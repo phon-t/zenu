@@ -232,6 +232,23 @@ def test_per_row_q_type_temperatures():
     print("[PASS] Per-row q_type temperatures match scalar-q_type forwards")
 
 
+def test_fp16_safe_mask_values():
+    # Kaggle smoke 2026-12-29: autocast einsum -> Half, masked_fill(-1e9)
+    # raised "value cannot be converted to type c10::Half without overflow"
+    # on first forward. All mask fills must be fp16-safe (-1e4).
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent / "zenu"
+    import re
+    for f in root.glob("*.py"):
+        assert not re.search(r"masked_fill\([^)]*-1e9", f.read_text()), f"{f} still has fp16-unsafe masked_fill -1e9"
+    if torch is not None:
+        x = torch.zeros(2, 3, dtype=torch.float16)
+        m = torch.tensor([[True, False, True]] * 2)
+        y = x.masked_fill(~m, -1e4)
+        assert torch.isfinite(y).all()
+    print("[PASS] Mask fills are fp16-safe (no -1e9)")
+
+
 if __name__ == "__main__":
     test_decisionbank_schema()
     test_when2call_train_sft_schema()
@@ -241,4 +258,5 @@ if __name__ == "__main__":
     test_collator_per_row_q_types_and_soft()
     test_mixed_batch_soft_mask_loss()
     test_per_row_q_type_temperatures()
+    test_fp16_safe_mask_values()
     print("\nALL REGRESSION TESTS PASSED!")

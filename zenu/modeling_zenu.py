@@ -331,7 +331,7 @@ class DecisionHeadMixin:
         h = self.opt_norm(h)
         scores = torch.einsum("d,bld->bl", self.opt_pool_query.float(), h.float())
         if mask is not None:
-            scores = scores.masked_fill(~mask, -1e9)
+            scores = scores.masked_fill(~mask, -1e4)  # fp16-safe (autocast einsum -> Half; -1e9 overflows)
         w = F.softmax(scores, dim=-1).to(h.dtype).unsqueeze(-1)
         return (w * h).sum(dim=1)
 
@@ -386,7 +386,7 @@ class DecisionHeadMixin:
             temp = torch.exp(self.log_temps[int(q_type)].float()).clamp(min=0.25, max=10.0)
             logits = raw_logits / temp
         if valid_mask is not None:
-            logits = logits.masked_fill(~valid_mask, -1e9)
+            logits = logits.masked_fill(~valid_mask, -1e4)  # fp16-safe mask value
         probs = F.softmax(logits, dim=-1)
         return {"logits": logits, "raw_logits": raw_logits, "probs": probs}
 

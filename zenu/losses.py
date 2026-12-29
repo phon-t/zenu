@@ -88,7 +88,7 @@ def skew_kl_distill_loss(
     eps = 1e-7
     logits = student_logits.float()
     if valid_mask is not None:
-        logits = logits.masked_fill(~valid_mask, -1e9)
+        logits = logits.masked_fill(~valid_mask, -1e4)  # fp16-safe mask value
     p_s = F.softmax(logits, dim=-1).clamp(min=eps)
     q = teacher_probs.float().clamp(min=0.0)
     if valid_mask is not None:
@@ -138,7 +138,7 @@ def decision_native_loss(
     """
     logits = logits.float()
     if valid_mask is not None:
-        logits = logits.masked_fill(~valid_mask, -1e9)
+        logits = logits.masked_fill(~valid_mask, -1e4)  # fp16-safe mask value
     log_probs = F.log_softmax(logits, dim=-1)
     probs = log_probs.exp()
     B, K = logits.shape
