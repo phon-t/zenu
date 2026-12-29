@@ -1,0 +1,20 @@
+# T4-safe pinned requirements for Kaggle Free 2x T4 GPUs (sm_75, CUDA 12.x)
+# NOTE: Do NOT install flash-attn on T4 (FlashAttention-2 requires Ampere sm_80+).
+# PyTorch SDPA automatically uses Turing-compatible memory-efficient attention.
+torch>=2.3.0
+transformers>=4.48.0
+datasets>=3.0.0
+accelerate>=1.0.0
+huggingface_hub>=0.26.0
+safetensors>=0.4.5
+scikit-learn>=1.4.0
+numpy>=1.26.0
+scipy>=1.13.0
+tqdm>=4.66.0
+pyyaml>=6.0
+# Optional for Stage 0 offline 4-bit teacher distillation on 2x T4:
+bitsandbytes>=0.44.0
+# Optional for inference serving (scripts/06_serve_inference.py):
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.7.0

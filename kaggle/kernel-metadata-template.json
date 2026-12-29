@@ -1,0 +1,16 @@
+{
+  "id": "YOUR_KAGGLE_USERNAME/zenu-ettin85m-train",
+  "title": "Zenu Ettin85M Training (2x T4 DDP)",
+  "code_file": "train_runner.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "machine_shape": "GpuT4x2"
+}
