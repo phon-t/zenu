@@ -52,7 +52,10 @@ def get_hf_token() -> str:
 
 
 def main():
-    get_hf_token()
+    if RUN_MODE != "stage0_data":
+        get_hf_token()
+    else:
+        print("[runner] Stage0 workaround: no HF token needed, saving to Kaggle output.", flush=True)
     # Kaggle PCIe 2x T4 stability: prevent NCCL P2P/IB hangs
     os.environ.setdefault("NCCL_P2P_DISABLE", "1")
     os.environ.setdefault("NCCL_IB_DISABLE", "1")
@@ -77,8 +80,8 @@ def main():
     if RUN_MODE == "stage0_data":
         sh(
             f"python scripts/01_build_dataset.py "
-            f"--hf_dataset_repo {HF_DATASET_REPO} "
-            f"--max_per_source 200000 --synthetic_docs 6000 --push_to_hub"
+            f"--output_dir /kaggle/working/zenu_corpus "
+            f"--max_per_source 200000 --synthetic_docs 6000"
         )
 
     elif RUN_MODE == "stage0b_distill":

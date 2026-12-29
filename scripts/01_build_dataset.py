@@ -26,6 +26,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
+from collections import Counter
 import random
 import sys
 from pathlib import Path
@@ -374,6 +376,18 @@ def main():
     out_path = Path(args.output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     ds_dict.save_to_disk(str(out_path))
+    # Plain-file export so Kaggle kernel output can be downloaded without any HF token.
+    for split, rows in [("train", train_rows), ("validation", val_rows), ("calibration", cal_rows)]:
+        ds_dict[split].to_parquet(str(out_path / f"{split}.parquet"))
+        with open(out_path / f"{split}.jsonl", "w") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    stats = {"total": n, "train": len(train_rows), "validation": len(val_rows), "calibration": len(cal_rows),
+             "sources": dict(Counter(str(r.get("source","?")) for r in all_rows)),
+             "q_types": dict(Counter(str(r.get("q_type","?")) for r in all_rows)),
+             "with_soft_probs": sum(1 for r in all_rows if r.get("soft_probs"))}
+    (out_path / "stats.json").write_text(json.dumps(stats, indent=2))
+    print("STATS " + json.dumps(stats))
     print(f"\nSaved unified corpus to {out_path}: train={len(train_rows):,}, val={len(val_rows):,}, cal={len(cal_rows):,}")
 
     if args.push_to_hub and args.hf_dataset_repo:
