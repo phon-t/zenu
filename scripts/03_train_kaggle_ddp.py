@@ -243,11 +243,12 @@ def selection_score(val_m: Dict, stage: int) -> float:
     return score
 
 
+@torch.no_grad()
 def evaluate_val(
     model_raw,
     val_loader,
     device: torch.device,
-    max_batches: int = 80,
+    max_batches: int = 160,
     eval_with_decline: bool = False,
     unseen_neg_loader=None,
 ) -> Dict[str, float]:
@@ -498,12 +499,12 @@ def main():
         pin_memory=(device.type == "cuda"),
         drop_last=True,
     )
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size * 2, shuffle=False, collate_fn=collator, num_workers=2)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collator, num_workers=2)
     unseen_neg_loader = None
     if args.stage >= 2 and "unseen_neg_eval" in ds_dict and len(ds_dict["unseen_neg_eval"]) > 0:
         unseen_neg_loader = DataLoader(
             UnifiedDecisionDataset(ds_dict["unseen_neg_eval"], shuffle_options=False),
-            batch_size=args.batch_size * 2, shuffle=False, collate_fn=collator, num_workers=2,
+            batch_size=args.batch_size, shuffle=False, collate_fn=collator, num_workers=2,
         )
 
     # 4. Separate LRs for pretrained backbone vs decision/loop head
