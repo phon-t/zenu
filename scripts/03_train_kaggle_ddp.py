@@ -617,6 +617,20 @@ def main():
                 neg_pair = None
                 neg_flipped_tgts = None
                 neg_flipped_soft = None
+                dummy_alt_logits = None
+                if args.stage >= 2 and "alt_batch" not in batch:
+                    # DDP ranks must run the same number of forwards: a batch
+                    # with no alt rows on one rank but alt rows on the other
+                    # desyncs the reducer and NCCL times out (Stage 2 v3).
+                    out_dummy = model(
+                        sq_ids[:1], opt_ids[:1],
+                        state_q_mask=sq_mask[:1],
+                        option_tok_mask=opt_tmask[:1],
+                        option_valid_mask=opt_vmask[:1],
+                        include_null=include_null,
+                        q_type=batch["q_types"][:1].to(device),
+                    )
+                    dummy_alt_logits = out_dummy["logits"]
                 if args.stage >= 2 and "alt_batch" in batch:
                     ab = batch["alt_batch"]
                     alt_idx = batch["alt_indices"].to(device)
@@ -675,6 +689,8 @@ def main():
                     **stage_cfg,
                 )
                 loss = loss_dict["loss"] / args.grad_accum
+                if dummy_alt_logits is not None:
+                    loss = loss + 0.0 * dummy_alt_logits.float().sum()
 
             scaler.scale(loss).backward()
             running_loss += float(loss_dict["loss"].item())
