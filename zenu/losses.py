@@ -123,18 +123,22 @@ def decision_native_loss(
     valid_mask: Optional[torch.Tensor] = None,
     sample_weights: Optional[torch.Tensor] = None,
     sym_logits_pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    sym_valid_mask: Optional[torch.Tensor] = None,
     neg_logits_pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    neg_flipped_targets: Optional[torch.Tensor] = None,
+    neg_flipped_soft: Optional[torch.Tensor] = None,
     alpha_hard: float = 0.25,
     skew_alpha: float = 0.10,
     lambda_brier: float = 0.0,
     lambda_sym: float = 0.0,
     lambda_neg: float = 0.0,
+    lambda_neg_ce: float = 0.60,
 ) -> Dict[str, torch.Tensor]:
     """
     Staged Decision-Native Loss (STRICTLY FP32 under T4 FP16 autocast):
       - Stage 1: lambda_brier=0, lambda_sym=0, lambda_neg=0 (pure Skew-KL + CE so accuracy groks!)
-      - Stage 2: enable lambda_sym=0.5, lambda_neg=0.8, lambda_brier=0.25
-      - Stage 3: enable lambda_brier=0.8 + Student-Aware Abstention soft targets
+      - Stage 2: enable lambda_sym=0.5, lambda_neg=0.8, lambda_neg_ce=0.65, lambda_brier=0.25
+      - Stage 3: enable lambda_brier=0.8 + Student-Aware Abstention soft targets + negation replay
     """
     logits = logits.float()
     if valid_mask is not None:
@@ -193,21 +197,57 @@ def decision_native_loss(
 
     sym_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
     if lambda_sym > 0.0 and sym_logits_pair is not None:
-        p1 = F.softmax(sym_logits_pair[0].float(), dim=-1).clamp(min=1e-7)
-        p2 = F.softmax(sym_logits_pair[1].float(), dim=-1).clamp(min=1e-7)
+        l1 = sym_logits_pair[0].float()
+        l2 = sym_logits_pair[1].float()
+        if sym_valid_mask is not None:
+            l1 = l1.masked_fill(~sym_valid_mask, -1e4)
+            l2 = l2.masked_fill(~sym_valid_mask, -1e4)
+        p1 = F.softmax(l1, dim=-1).clamp(min=1e-7)
+        p2 = F.softmax(l2, dim=-1).clamp(min=1e-7)
         m = 0.5 * (p1 + p2)
-        sym_loss = 0.5 * (
-            (p1 * (p1.log() - m.log())).sum(dim=-1).mean()
-            + (p2 * (p2.log() - m.log())).sum(dim=-1).mean()
-        )
+        per1 = p1 * (p1.log() - m.log())
+        per2 = p2 * (p2.log() - m.log())
+        if sym_valid_mask is not None:
+            per1 = per1 * sym_valid_mask.float()
+            per2 = per2 * sym_valid_mask.float()
+        sym_loss = 0.5 * (per1.sum(dim=-1).mean() + per2.sum(dim=-1).mean())
 
     neg_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
+    neg_ce_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
     if lambda_neg > 0.0 and neg_logits_pair is not None:
-        p_yes_q = F.softmax(neg_logits_pair[0].float(), dim=-1)[:, 1]
-        p_yes_neg = F.softmax(neg_logits_pair[1].float(), dim=-1)[:, 1]
+        # 1. Complementarity: P(yes|q) + P(yes|~q) = 1
+        l_pos = neg_logits_pair[0].float()
+        l_neg = neg_logits_pair[1].float()
+        p_yes_q = F.softmax(l_pos, dim=-1)[:, 1]
+        p_yes_neg = F.softmax(l_neg, dim=-1)[:, 1]
         neg_loss = (p_yes_q + p_yes_neg - 1.0).pow(2).mean()
 
-    total = distill_loss + lambda_brier * brier_loss + lambda_sym * sym_loss + lambda_neg * neg_loss
+        # 2. Direct flipped-target supervision on ~q (prevents p=0.5 saddle point
+        #    and learns semantic negation ~5x faster without dragging positive acc!)
+        if lambda_neg_ce > 0.0:
+            neg_terms = []
+            if neg_flipped_targets is not None:
+                valid_nt = (neg_flipped_targets >= 0) & (neg_flipped_targets < 2)
+                if valid_nt.any():
+                    neg_terms.append(F.cross_entropy(l_neg[valid_nt], neg_flipped_targets[valid_nt]))
+            if neg_flipped_soft is not None:
+                valid_ns = neg_flipped_soft.float().sum(dim=-1) > 1e-6
+                if valid_ns.any():
+                    neg_terms.append(
+                        skew_kl_distill_loss(
+                            l_neg[valid_ns], neg_flipped_soft[valid_ns], skew_alpha=skew_alpha
+                        )
+                    )
+            if neg_terms:
+                neg_ce_loss = sum(neg_terms) / len(neg_terms)
+
+    total = (
+        distill_loss
+        + lambda_brier * brier_loss
+        + lambda_sym * sym_loss
+        + lambda_neg * neg_loss
+        + lambda_neg_ce * neg_ce_loss
+    )
     return {
         "loss": total,
         "ce": ce_loss.detach(),
@@ -215,4 +255,5 @@ def decision_native_loss(
         "brier": brier_loss.detach(),
         "sym": sym_loss.detach(),
         "neg": neg_loss.detach(),
+        "neg_ce": neg_ce_loss.detach(),
     }

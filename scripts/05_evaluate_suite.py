@@ -42,7 +42,7 @@ from zenu import (
     selective_accuracy_curve,
 )
 from zenu.data_utils import format_state_question
-from zenu.dataset_schema import parse_label, parse_options, parse_qtype, parse_soft_distribution
+from zenu.ood_parsers import parse_opendecisions_row
 
 
 @torch.no_grad()
@@ -69,7 +69,7 @@ def predict_single(model, tokenizer, device, state: str, question: str, options:
 def eval_opendecisions(model, tokenizer, device, max_items: int = 1000) -> Dict:
     print("Evaluating on jgeuter/OpenDecisions...", flush=True)
     try:
-        ds = load_dataset("jgeuter/OpenDecisions", split="test")  # test-only dataset
+        ds = load_dataset("jgeuter/OpenDecisions", "default", split="test")  # test-only dataset
     except Exception as e:
         return {"error": str(e)}
 
@@ -80,19 +80,10 @@ def eval_opendecisions(model, tokenizer, device, max_items: int = 1000) -> Dict:
     for i, row in enumerate(ds):
         if i >= max_items:
             break
-        state = str(row.get("state") or row.get("context") or "")
-        q = str(row.get("question") or "")
-        # Same schema as DecisionBank: options are {id, description} dicts,
-        # qtype (not question_type), soft targets in target_distribution.
-        opts, opt_ids = parse_options(row.get("options") or row.get("choices"))
-        if len(opts) < 2:
+        rec = parse_opendecisions_row(row)
+        if rec is None or rec["target"] < 0:
             continue
-        soft = parse_soft_distribution(row.get("target_distribution"), opts, opt_ids)
-        tgt = parse_label(row.get("label", row.get("answer_idx", row.get("target", -1))),
-                          opts, opt_ids, soft)
-        if tgt < 0:
-            continue
-        qt = parse_qtype(row.get("qtype", row.get("question_type", row.get("type"))))
+        state, q, opts, tgt, qt = rec["state"], rec["question"], rec["options"], rec["target"], rec["q_type"]
 
         p = predict_single(model, tokenizer, device, state, q, opts, q_type=qt)
         padded = torch.zeros(16)

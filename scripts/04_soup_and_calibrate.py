@@ -1,18 +1,19 @@
 """
-Stage 4 — Model Souping (Convex Weight Averaging) + Per-Type Temperature Calibration.
+Stage 4 — Model Souping (Optional) + Per-Type Temperature Calibration (CPU-Ready, Zero GPU Required).
 
-Combines 2-3 checkpoints (e.g., independent Stage 3 seeds or Stage 2 + Stage 3 checkpoints)
-in float32 weight space, fits per-question-type temperatures (Choice, Yes/No, Score;
-clamped T >= 1.0 to prevent over-sharpening per 'Releasing the Inner Jev'), and pushes
-the final production release weights to HuggingFace Hub!
+Supports BOTH:
+  - Single-checkpoint post-hoc calibration (e.g., Stage 3 final -> fits Choice/YesNo/Score T >= 1.0)
+  - Multi-checkpoint Model Souping (e.g., seed42 + seed101 averaged in float32, then calibrated)
 
-Usage:
+Uses fast CPU bf16 autocast + fp32 head when run without a GPU, accepts local parquet directories,
+HuggingFace save_to_disk directories, or HF repos, verifies before-vs-after ECE/Brier/Decision Score
+on validation, and defaults HF uploads to private=True.
+
+Usage (CPU, 0 GPU hours):
   python scripts/04_soup_and_calibrate.py \
-      --checkpoints YOUR_HF_USER/zenu-s3-seed42 YOUR_HF_USER/zenu-s3-seed101 \
-      --weights 0.5 0.5 \
-      --dataset_repo YOUR_HF_USER/zenu-corpus-v1 \
-      --output_dir ./release/zenu-ettin85m-v1 \
-      --push_hf_repo YOUR_HF_USER/zenu-ettin85m-v1
+      --checkpoints ~/workspace/zenu/stage3/checkpoint-final \
+      --dataset_repo ~/workspace/zenu/corpus \
+      --output_dir ~/workspace/zenu/release/zenu-v1-calibrated
 """
 
 from __future__ import annotations
@@ -20,9 +21,10 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -33,7 +35,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from zenu import ZenuEttin
+from zenu import ZenuEttin, aa_decision_score
 from zenu.data_utils import DecisionCollator, UnifiedDecisionDataset
 
 
@@ -44,8 +46,24 @@ def resolve_ckpt(path_or_repo: str, cache_dir: Path, idx: int) -> Path:
     return Path(snapshot_download(repo_id=path_or_repo, local_dir=str(cache_dir / f"ckpt_{idx}")))
 
 
+def load_corpus(dataset_repo: str):
+    p = Path(dataset_repo)
+    if p.exists() and (p / "calibration.parquet").exists():
+        files = {
+            k: str(p / f"{k}.parquet")
+            for k in ("train", "validation", "calibration")
+            if (p / f"{k}.parquet").exists()
+        }
+        return load_dataset("parquet", data_files=files)
+    if p.exists():
+        return load_from_disk(dataset_repo)
+    return load_dataset(dataset_repo)
+
+
 def soup_models(models: List[nn.Module], weights: List[float]) -> nn.Module:
     assert len(models) == len(weights)
+    if len(models) == 1:
+        return copy.deepcopy(models[0])
     w_sum = sum(weights)
     weights = [w / w_sum for w in weights]
     souped = copy.deepcopy(models[0])
@@ -86,6 +104,97 @@ def fit_scalar_temp(raw_logits_list: List[torch.Tensor], targets_list: List[int]
     return float(torch.exp(log_t).clamp(min=min_temp, max=10.0).item())
 
 
+@torch.no_grad()
+def collect_raw_logits(
+    model: ZenuEttin,
+    split_ds,
+    collator: DecisionCollator,
+    device: torch.device,
+    cpu_bf16: bool = True,
+    batch_size: int = 16,
+) -> Tuple[Dict[int, List[torch.Tensor]], Dict[int, List[int]]]:
+    by_type_logits: Dict[int, List[torch.Tensor]] = {0: [], 1: [], 2: []}
+    by_type_targets: Dict[int, List[int]] = {0: [], 1: [], 2: []}
+
+    loader = DataLoader(
+        UnifiedDecisionDataset(split_ds, shuffle_options=False),
+        batch_size=batch_size, shuffle=False, collate_fn=collator,
+    )
+    for batch in loader:
+        sq_ids = batch["state_q_ids"].to(device)
+        sq_mask = batch["state_q_mask"].to(device)
+        opt_ids = batch["option_ids"].to(device)
+        opt_tmask = batch["option_tok_mask"].to(device)
+        opt_vmask = batch["option_valid_mask"].to(device)
+        q_types = batch["q_types"].to(device)
+
+        if device.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out = model(
+                    sq_ids, opt_ids,
+                    state_q_mask=sq_mask, option_tok_mask=opt_tmask,
+                    option_valid_mask=opt_vmask, include_null=False, q_type=q_types,
+                )
+        elif cpu_bf16:
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                mem, summ, fmask = model.encode_state_question(sq_ids, sq_mask)
+                ov = model.encode_options(opt_ids, opt_tmask)
+            out = model.score_options_from_memory(
+                mem.float(), summ.float(), fmask, ov.float(),
+                option_valid_mask=opt_vmask, include_null=False, q_type=q_types,
+            )
+        else:
+            out = model(
+                sq_ids, opt_ids,
+                state_q_mask=sq_mask, option_tok_mask=opt_tmask,
+                option_valid_mask=opt_vmask, include_null=False, q_type=q_types,
+            )
+
+        raw = out["raw_logits"].float().cpu()
+        vm = batch["option_valid_mask"]
+        tgts = batch["targets"]
+        qts = batch["q_types"]
+        for i in range(raw.shape[0]):
+            k_i = int(vm[i].sum().item())
+            t_i = int(tgts[i].item())
+            qt = int(qts[i].item())
+            if qt in by_type_logits and 0 <= t_i < k_i:
+                by_type_logits[qt].append(raw[i, :k_i])
+                by_type_targets[qt].append(t_i)
+    return by_type_logits, by_type_targets
+
+
+def eval_logits_with_temps(
+    by_type_logits: Dict[int, List[torch.Tensor]],
+    by_type_targets: Dict[int, List[int]],
+    temps: Dict[int, float],
+) -> Dict[str, Dict[str, float]]:
+    qnames = {0: "choice", 1: "yesno", 2: "score"}
+    all_p, all_t = [], []
+    out: Dict[str, Dict[str, float]] = {}
+    for qt in (0, 1, 2):
+        lgs = by_type_logits[qt]
+        tgs = by_type_targets[qt]
+        if not lgs:
+            continue
+        T = temps.get(qt, 1.0)
+        max_k = max(lg.shape[0] for lg in lgs)
+        P = torch.zeros((len(lgs), max_k), dtype=torch.float32)
+        for i, lg in enumerate(lgs):
+            P[i, : lg.shape[0]] = F.softmax(lg / T, dim=-1)
+        Y = torch.tensor(tgs, dtype=torch.long)
+        out[qnames[qt]] = aa_decision_score(P, Y, has_decline=False)
+        out[qnames[qt]]["n"] = len(tgs)
+        # Pad to 17 for global aggregate
+        P17 = torch.zeros((len(lgs), 17), dtype=torch.float32)
+        P17[:, :max_k] = P
+        all_p.append(P17)
+        all_t.append(Y)
+    if all_p:
+        out["overall"] = aa_decision_score(torch.cat(all_p, dim=0), torch.cat(all_t, dim=0), has_decline=False)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoints", nargs="+", required=True)
@@ -93,7 +202,11 @@ def main():
     ap.add_argument("--dataset_repo", type=str, required=True)
     ap.add_argument("--output_dir", type=str, default="./release/zenu-final")
     ap.add_argument("--push_hf_repo", type=str, default="")
-    ap.add_argument("--max_cal_samples", type=int, default=4000)
+    ap.add_argument("--public", action="store_true", help="Make HF repo public (default: private)")
+    ap.add_argument("--max_cal_samples", type=int, default=5001)
+    ap.add_argument("--max_val_samples", type=int, default=5000)
+    ap.add_argument("--max_state_len", type=int, default=1024)
+    ap.add_argument("--no_cpu_bf16", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -104,71 +217,60 @@ def main():
     models = [ZenuEttin.load_zenu(d, map_location="cpu") for d in ckpt_dirs]
     weights = args.weights if args.weights else [1.0 / len(models)] * len(models)
 
-    print(f"Souping {len(models)} checkpoints with weights {weights} ...", flush=True)
+    print(f"Souping {len(models)} checkpoint(s) with weights {weights} ...", flush=True)
     souped = soup_models(models, weights)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(min(os.cpu_count() or 2, 4))
     souped = souped.to(device).eval()
+    cpu_bf16 = (device.type == "cpu") and (not args.no_cpu_bf16)
 
     tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dirs[0]))
-    ds_dict = load_from_disk(args.dataset_repo) if Path(args.dataset_repo).exists() else load_dataset(args.dataset_repo)
+    ds_dict = load_corpus(args.dataset_repo)
     cal_split = ds_dict["calibration"] if "calibration" in ds_dict else ds_dict["validation"]
     cal_split = cal_split.select(range(min(len(cal_split), args.max_cal_samples)))
+    collator = DecisionCollator(tokenizer, max_state_len=args.max_state_len, max_opt_len=64)
 
-    # Collect raw logits per question type (0=choice, 1=yesno, 2=score)
-    by_type_logits = {0: [], 1: [], 2: []}
-    by_type_targets = {0: [], 1: [], 2: []}
-    collator = DecisionCollator(tokenizer, max_state_len=1024, max_opt_len=64)
+    print(f"Collecting calibration logits on {len(cal_split):,} rows (device={device}, cpu_bf16={cpu_bf16})...", flush=True)
+    cal_logits, cal_targets = collect_raw_logits(souped, cal_split, collator, device, cpu_bf16=cpu_bf16)
 
-    with torch.no_grad():
-        for qt in (0, 1, 2):
-            sub_idx = [i for i, r in enumerate(cal_split) if int(r.get("q_type", 0)) == qt]
-            if not sub_idx:
-                continue
-            loader = DataLoader(
-                UnifiedDecisionDataset(cal_split.select(sub_idx), shuffle_options=False),
-                batch_size=16, shuffle=False, collate_fn=collator,
-            )
-            for batch in loader:
-                out = souped(
-                    batch["state_q_ids"].to(device),
-                    batch["option_ids"].to(device),
-                    state_q_mask=batch["state_q_mask"].to(device),
-                    option_tok_mask=batch["option_tok_mask"].to(device),
-                    option_valid_mask=batch["option_valid_mask"].to(device),
-                    include_null=False,
-                    q_type=qt,
-                )
-                raw = out["raw_logits"].float().cpu()
-                vm = batch["option_valid_mask"]
-                tgts = batch["targets"]
-                for i in range(raw.shape[0]):
-                    k_i = int(vm[i].sum().item())
-                    t_i = int(tgts[i].item())
-                    if 0 <= t_i < k_i:
-                        by_type_logits[qt].append(raw[i, :k_i])
-                        by_type_targets[qt].append(t_i)
-
-    fitted = {}
+    old_temps = {qt: float(souped.log_temps.data[qt].exp().item()) for qt in (0, 1, 2)}
+    fitted_by_id: Dict[int, float] = {}
+    fitted: Dict[str, float] = {}
     with torch.no_grad():
         for qt, label in [(0, "choice"), (1, "yesno"), (2, "score")]:
-            T = fit_scalar_temp(by_type_logits[qt], by_type_targets[qt], min_temp=1.0)
+            T = fit_scalar_temp(cal_logits[qt], cal_targets[qt], min_temp=1.0)
             souped.log_temps.data[qt] = float(torch.log(torch.tensor(T)).item())
+            fitted_by_id[qt] = T
             fitted[label] = round(T, 4)
 
     print(f"Fitted per-type calibration temperatures (T >= 1.0): {json.dumps(fitted)}", flush=True)
+
+    # Verify before-vs-after on validation split if available
+    cal_report: Dict[str, object] = {"fitted_temps": fitted, "previous_temps": {k: round(v, 4) for k, v in old_temps.items()}}
+    if "validation" in ds_dict and args.max_val_samples > 0:
+        val_split = ds_dict["validation"].select(range(min(len(ds_dict["validation"]), args.max_val_samples)))
+        print(f"Verifying before-vs-after calibration on {len(val_split):,} validation rows...", flush=True)
+        val_logits, val_targets = collect_raw_logits(souped, val_split, collator, device, cpu_bf16=cpu_bf16)
+        cal_report["val_before"] = eval_logits_with_temps(val_logits, val_targets, old_temps)
+        cal_report["val_after"] = eval_logits_with_temps(val_logits, val_targets, fitted_by_id)
+        print("Validation BEFORE:", json.dumps(cal_report["val_before"].get("overall", {})), flush=True)
+        print("Validation AFTER :", json.dumps(cal_report["val_after"].get("overall", {})), flush=True)
+
+    (out_dir / "calibration_report.json").write_text(json.dumps(cal_report, indent=2), encoding="utf-8")
     souped.save_zenu(out_dir, extra_meta={"souped_from": args.checkpoints, "fitted_temps": fitted})
     tokenizer.save_pretrained(str(out_dir))
 
     if args.push_hf_repo:
         api = HfApi()
-        api.create_repo(repo_id=args.push_hf_repo, exist_ok=True, repo_type="model")
+        api.create_repo(repo_id=args.push_hf_repo, exist_ok=True, repo_type="model", private=(not args.public))
         api.upload_folder(
             folder_path=str(out_dir),
             repo_id=args.push_hf_repo,
             repo_type="model",
-            commit_message=f"Stage 4 Souped & Calibrated release (temps={fitted})",
+            commit_message=f"Stage 4 Calibrated release (temps={fitted})",
         )
-        print(f"Pushed final release to https://huggingface.co/{args.push_hf_repo}", flush=True)
+        print(f"Pushed release to https://huggingface.co/{args.push_hf_repo} (private={not args.public})", flush=True)
 
 
 if __name__ == "__main__":

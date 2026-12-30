@@ -194,6 +194,10 @@ class DecisionCollator:
         enc["has_soft"] = has_soft
         enc["sample_weights"] = weights
         enc["include_null"] = any_decline
+        enc["has_decline_row"] = torch.tensor([bool(b.get("has_decline", False)) for b in batch], dtype=torch.bool)
+        enc["allow_student_abstention"] = torch.tensor(
+            [bool(b.get("allow_student_abstention", False)) for b in batch], dtype=torch.bool
+        )
         # Per-row q_types: mixed batches must keep each row's own temperature.
         # "q_type" (scalar) is kept only for backward-compatible callers.
         enc["q_types"] = torch.tensor(q_types, dtype=torch.long)

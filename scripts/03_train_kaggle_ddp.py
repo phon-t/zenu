@@ -94,19 +94,19 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
-def upload_checkpoint_to_hf(local_dir: Path, hf_repo_id: str, commit_msg: str):
+def upload_checkpoint_to_hf(local_dir: Path, hf_repo_id: str, commit_msg: str, private: bool = True):
     if not hf_repo_id:
         return
     try:
         api = HfApi()
-        api.create_repo(repo_id=hf_repo_id, exist_ok=True, repo_type="model")
+        api.create_repo(repo_id=hf_repo_id, exist_ok=True, repo_type="model", private=private)
         api.upload_folder(
             folder_path=str(local_dir),
             repo_id=hf_repo_id,
             repo_type="model",
             commit_message=commit_msg,
         )
-        print(f"[HF-SYNC] Uploaded {local_dir} -> https://huggingface.co/{hf_repo_id}", flush=True)
+        print(f"[HF-SYNC] Uploaded {local_dir} -> https://huggingface.co/{hf_repo_id} (private={private})", flush=True)
     except Exception as e:
         print(f"[HF-SYNC WARN] Upload failed (will retry next checkpoint): {e}", flush=True)
 
@@ -116,12 +116,23 @@ def student_aware_abstention_targets(
     model_raw,
     batch: Dict,
     device: torch.device,
-    margin_threshold: float = 0.55,
+    margin_threshold: float = 0.65,
 ) -> torch.Tensor:
     """
-    Stage 3 secret weapon: probes the STUDENT itself on the batch and builds soft targets
-    that route errors / uncertain predictions onto the explicit Null/Decline slot (last index),
-    directly protecting the 50.0 AA Decision Score floor!
+    Stage 3 Student-Aware Abstention target builder (FIXED: respects per-row allow_student_abstention!).
+
+    Three clean regimes so null_option_vec wakes up WITHOUT hurting answerable scores:
+      1. Explicit Decline / Unanswerable rows (g == K, e.g. SQuAD-v2 unanswerable MCQ):
+           -> Strong Decline target (0.92 on slot K, 0.08 smoothed across valid options).
+      2. Answerable in-context rows (allow_student_abstention == False, e.g. DecisionBank,
+         contrastive SQuAD-v2 answerable MCQ, When2Call, MNLI, BoolQ, Paperclip):
+           -> ZERO Decline mass! Uses original teacher soft_probs (if present) or smoothed
+              gold one-hot (0.94 on gold, 0.06 on distractors, 0.00 on Decline slot K; softened fix #5).
+      3. Closed-book / epistemic rows (allow_student_abstention == True and 0 <= g < K,
+         e.g. MMLU auxiliary_train):
+           -> Probes the student itself! If student gets it wrong -> 0.85 Decline;
+              if right but low-confidence (< margin_threshold) -> 0.35 Decline;
+              if right and confident -> 0.92 gold / 0.04 Decline.
     """
     model_raw.eval()
     sq_ids = batch["state_q_ids"].to(device, non_blocking=True)
@@ -130,61 +141,122 @@ def student_aware_abstention_targets(
     opt_tmask = batch["option_tok_mask"].to(device, non_blocking=True)
     opt_vmask = batch["option_valid_mask"].to(device, non_blocking=True)
     tgts = batch["targets"].to(device, non_blocking=True)
+    orig_soft = batch["soft_probs"].to(device, non_blocking=True)
+    has_soft = batch["has_soft"].to(device, non_blocking=True)
+    allow_abst = batch.get(
+        "allow_student_abstention",
+        torch.zeros(tgts.shape[0], dtype=torch.bool),
+    ).to(device, non_blocking=True)
 
-    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-        out = model_raw(
-            sq_ids, opt_ids,
-            state_q_mask=sq_mask,
-            option_tok_mask=opt_tmask,
-            option_valid_mask=opt_vmask,
-            include_null=True,
-            q_type=batch["q_types"].to(device),
-        )
-    probs = out["probs"].float()  # [B, K+1]
-    B, K_plus_1 = probs.shape
-    K = K_plus_1 - 1
-    ans_p = probs[:, :K]
-    pred_p, pred_idx = ans_p.max(dim=-1)
-    new_soft = torch.zeros_like(probs)
+    B = tgts.shape[0]
+    K = opt_vmask.shape[1]
+    new_soft = torch.zeros((B, K + 1), dtype=torch.float32, device=device)
+
+    # Only run the student probe forward if at least one row needs closed-book probing
+    needs_probe = allow_abst & (tgts >= 0) & (tgts < K)
+    pred_p = torch.zeros(B, dtype=torch.float32, device=device)
+    pred_idx = torch.zeros(B, dtype=torch.long, device=device)
+    if needs_probe.any():
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
+            out = model_raw(
+                sq_ids, opt_ids,
+                state_q_mask=sq_mask,
+                option_tok_mask=opt_tmask,
+                option_valid_mask=opt_vmask,
+                include_null=True,
+                q_type=batch["q_types"].to(device),
+            )
+        probs = out["probs"].float()  # [B, K+1]
+        ans_p = probs[:, :K]
+        # Renormalize answer-only probs so student confidence isn't depressed by early null mass
+        ans_p = ans_p / ans_p.sum(dim=-1, keepdim=True).clamp(min=1e-7)
+        pred_p, pred_idx = ans_p.max(dim=-1)
 
     for i in range(B):
         g = int(tgts[i].item())
-        valid_k = int(opt_vmask[i].sum().item())
-        if g == K or g < 0:
-            # Known unknowable item -> strong decline target
-            new_soft[i, K] = 0.90
-            rem = 0.10 / max(valid_k, 1)
-            new_soft[i, :valid_k] = rem
-        elif pred_idx[i].item() == g and pred_p[i].item() >= margin_threshold:
-            new_soft[i, g] = 0.88
-            new_soft[i, K] = 0.08
-            rem = 0.04 / max(valid_k - 1, 1)
-            for k in range(valid_k):
-                if k != g:
-                    new_soft[i, k] = rem
-        elif pred_idx[i].item() == g:
-            new_soft[i, g] = 0.55
-            new_soft[i, K] = 0.40
-            rem = 0.05 / max(valid_k - 1, 1)
-            for k in range(valid_k):
-                if k != g:
-                    new_soft[i, k] = rem
+        valid_k = max(int(opt_vmask[i].sum().item()), 1)
+
+        if g == K:
+            # Explicit unanswerable / Decline gold item -> strong Decline target
+            new_soft[i, K] = 0.92
+            new_soft[i, :valid_k] = 0.08 / valid_k
+        elif not bool(allow_abst[i].item()):
+            # Answerable in-context item -> NEVER push mass onto Decline!
+            if bool(has_soft[i].item()) and orig_soft[i, :valid_k].sum().item() > 1e-6:
+                sp = orig_soft[i, :valid_k].float()
+                new_soft[i, :valid_k] = sp / sp.sum().clamp(min=1e-7)
+                new_soft[i, K] = 0.0
+            elif 0 <= g < valid_k:
+                if valid_k == 1:
+                    new_soft[i, 0] = 1.0
+                else:
+                    new_soft[i, :valid_k] = 0.06 / (valid_k - 1)
+                    new_soft[i, g] = 0.94
+                new_soft[i, K] = 0.0
+            else:
+                new_soft[i, K] = 0.92
+                new_soft[i, :valid_k] = 0.08 / valid_k
+        elif 0 <= g < valid_k:
+            # Closed-book epistemic item -> Student-Aware Abstention!
+            p_i = float(pred_p[i].item())
+            idx_i = int(pred_idx[i].item())
+            if idx_i == g and p_i >= margin_threshold:
+                new_soft[i, g] = 0.92
+                new_soft[i, K] = 0.04
+                rem = 0.04 / max(valid_k - 1, 1)
+                for k in range(valid_k):
+                    if k != g:
+                        new_soft[i, k] = rem
+            elif idx_i == g:
+                new_soft[i, g] = 0.60
+                new_soft[i, K] = 0.35
+                rem = 0.05 / max(valid_k - 1, 1)
+                for k in range(valid_k):
+                    if k != g:
+                        new_soft[i, k] = rem
+            else:
+                new_soft[i, K] = 0.85
+                new_soft[i, g] = 0.11
+                rem = 0.04 / max(valid_k - 1, 1)
+                for k in range(valid_k):
+                    if k != g:
+                        new_soft[i, k] = rem
         else:
-            # Student got this wrong -> teach student to abstain rather than hallucinate!
-            new_soft[i, K] = 0.82
-            new_soft[i, g] = 0.14
-            rem = 0.04 / max(valid_k - 1, 1)
-            for k in range(valid_k):
-                if k != g:
-                    new_soft[i, k] = rem
+            new_soft[i, K] = 0.92
+            new_soft[i, :valid_k] = 0.08 / valid_k
+
     model_raw.train()
     return new_soft
 
 
 @torch.no_grad()
-def evaluate_val(model_raw, val_loader, device: torch.device, max_batches: int = 80) -> Dict[str, float]:
+def selection_score(val_m: Dict, stage: int) -> float:
+    """Fix #4: joint best-checkpoint metric. Stage 3 must not pick a checkpoint
+    from before abstention wakes, so blend with_decline_ds; penalize unseen
+    negation fail-to-flip in stages >=2. Final checkpoint is always saved too."""
+    ds = float(val_m.get("decision_score", 0.0))
+    score = ds
+    if stage >= 3 and "with_decline_ds" in val_m:
+        score = 0.5 * ds + 0.5 * float(val_m["with_decline_ds"])
+    if stage >= 2 and "unseen_neg_fail_to_flip_pct" in val_m:
+        score -= 0.05 * float(val_m["unseen_neg_fail_to_flip_pct"])
+    return score
+
+
+def evaluate_val(
+    model_raw,
+    val_loader,
+    device: torch.device,
+    max_batches: int = 80,
+    eval_with_decline: bool = False,
+    unseen_neg_loader=None,
+) -> Dict[str, float]:
     model_raw.eval()
     all_probs, all_tgts = [], []
+    all_probs_dec, all_tgts_dec = [], []
+    null_probs_sum = 0.0
+    null_count = 0
+
     for i, batch in enumerate(val_loader):
         if i >= max_batches:
             break
@@ -200,24 +272,97 @@ def evaluate_val(model_raw, val_loader, device: torch.device, max_batches: int =
                 state_q_mask=sq_mask,
                 option_tok_mask=opt_tmask,
                 option_valid_mask=opt_vmask,
-                include_null=batch["include_null"],
+                include_null=False,
                 q_type=batch["q_types"].to(device),
             )
         probs = out["probs"].float().cpu()
-        # Evaluate rows with valid hard targets
         valid = tgts >= 0
         if valid.any():
-            # Pad to fixed width 17 for clean concatenation across variable-K batches
             B_v, K_v = probs[valid].shape
             padded = torch.zeros((B_v, 17), dtype=torch.float32)
             padded[:, :K_v] = probs[valid]
             all_probs.append(padded)
             all_tgts.append(tgts[valid])
 
-    model_raw.train()
+        if eval_with_decline:
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
+                out_d = model_raw(
+                    sq_ids, opt_ids,
+                    state_q_mask=sq_mask,
+                    option_tok_mask=opt_tmask,
+                    option_valid_mask=opt_vmask,
+                    include_null=True,
+                    q_type=batch["q_types"].to(device),
+                )
+            pd = out_d["probs"].float().cpu()
+            null_probs_sum += float(pd[:, -1].sum().item())
+            null_count += int(pd.shape[0])
+            if valid.any():
+                pv = pd[valid]
+                B_v, K_v = pv.shape
+                padded_d = torch.zeros((B_v, 17), dtype=torch.float32)
+                padded_d[:, : K_v - 1] = pv[:, : K_v - 1]
+                padded_d[:, 16] = pv[:, -1]
+                all_probs_dec.append(padded_d)
+                all_tgts_dec.append(tgts[valid])
+
     if not all_probs:
-        return {"decision_score": 0.0, "accuracy_pct": 0.0, "ece_pct": 0.0, "brier": 1.0}
-    return aa_decision_score(torch.cat(all_probs, dim=0), torch.cat(all_tgts, dim=0), has_decline=False)
+        res = {"decision_score": 0.0, "accuracy_pct": 0.0, "ece_pct": 0.0, "brier": 1.0}
+    else:
+        res = aa_decision_score(torch.cat(all_probs, dim=0), torch.cat(all_tgts, dim=0), has_decline=False)
+
+    if eval_with_decline and all_probs_dec:
+        dec_m = aa_decision_score(torch.cat(all_probs_dec, dim=0), torch.cat(all_tgts_dec, dim=0), has_decline=True)
+        res["with_decline_ds"] = dec_m["decision_score"]
+        res["with_decline_abst_pct"] = dec_m["abstention_rate_pct"]
+        res["mean_null_prob_pct"] = round(100.0 * null_probs_sum / max(null_count, 1), 2)
+
+    # Optional unseen-phrasing negation check during Stage 2/3
+    if unseen_neg_loader is not None:
+        n_tot, n_fail, n_both = 0, 0, 0
+        comp_sum = 0.0
+        for batch in unseen_neg_loader:
+            if "alt_batch" not in batch:
+                continue
+            ab = batch["alt_batch"]
+            alt_idx = batch["alt_indices"].to(device)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
+                o1 = model_raw(
+                    batch["state_q_ids"].to(device), batch["option_ids"].to(device),
+                    state_q_mask=batch["state_q_mask"].to(device),
+                    option_tok_mask=batch["option_tok_mask"].to(device),
+                    option_valid_mask=batch["option_valid_mask"].to(device),
+                    include_null=False, q_type=batch["q_types"].to(device),
+                )
+                o2 = model_raw(
+                    ab["state_q_ids"].to(device), ab["option_ids"].to(device),
+                    state_q_mask=ab["state_q_mask"].to(device),
+                    option_tok_mask=ab["option_tok_mask"].to(device),
+                    option_valid_mask=ab["option_valid_mask"].to(device),
+                    include_null=False, q_type=batch["alt_q_types"].to(device),
+                )
+            p1 = F.softmax(o1["logits"][alt_idx, :2].float(), dim=-1).cpu()
+            p2 = F.softmax(o2["logits"][:, :2].float(), dim=-1).cpu()
+            tg = batch["targets"][batch["alt_indices"]].cpu()
+            for j in range(p1.shape[0]):
+                y = int(tg[j].item())
+                if y not in (0, 1):
+                    continue
+                pred1 = int(p1[j].argmax().item())
+                pred2 = int(p2[j].argmax().item())
+                n_tot += 1
+                if pred1 == pred2:
+                    n_fail += 1
+                if pred1 == y and pred2 == (1 - y):
+                    n_both += 1
+                comp_sum += abs(float(p1[j, 1].item()) + float(p2[j, 1].item()) - 1.0)
+        if n_tot > 0:
+            res["unseen_neg_fail_to_flip_pct"] = round(100.0 * n_fail / n_tot, 2)
+            res["unseen_neg_both_correct_pct"] = round(100.0 * n_both / n_tot, 2)
+            res["unseen_neg_comp_err_pp"] = round(100.0 * comp_sum / n_tot, 2)
+
+    model_raw.train()
+    return res
 
 
 def main():
@@ -245,6 +390,9 @@ def main():
     ap.add_argument("--eval_every_steps", type=int, default=400)
     ap.add_argument("--max_hours", type=float, default=11.2, help="Graceful stop before Kaggle 12h timeout")
     ap.add_argument("--max_train_samples", type=int, default=0, help="0 = use all")
+    ap.add_argument("--freeze_log_temps", action="store_true", help="Freeze learned log_temps (fit post-hoc in Stage 4)")
+    ap.add_argument("--skip_stage2_auto_subsample", action="store_true", help="Use full curated Stage 2 dataset without re-subsampling")
+    ap.add_argument("--public_hf_repo", action="store_true", help="Make auto-created HF repo public (default: private)")
     args = ap.parse_args()
 
     rank, world_size, local_rank, device = setup_ddp()
@@ -285,6 +433,12 @@ def main():
         else:
             model = build_model(args.arch, vocab_size=len(tokenizer), n_loops=args.n_loops)
 
+    if args.freeze_log_temps or args.stage >= 2:
+        # Stage 1 showed learned log_temps stayed ~1.0 while Stage 4 post-hoc LBFGS slashed ECE.
+        model.log_temps.requires_grad_(False)
+        if is_main:
+            print("[CONFIG] Frozen log_temps (will fit per-type temperatures post-hoc in Stage 4).", flush=True)
+
     if is_main:
         print("Parameter Breakdown:", json.dumps(model.parameter_breakdown(), indent=2), flush=True)
 
@@ -293,8 +447,16 @@ def main():
     if world_size > 1:
         model = DDP(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=True)
 
-    # 3. Load Dataset
-    if Path(args.dataset_repo).exists():
+    # 3. Load Dataset (supports HF repo, save_to_disk dir, OR Kaggle auto-extracted parquet dir)
+    ds_path = Path(args.dataset_repo)
+    if ds_path.exists() and (ds_path / "train.parquet").exists():
+        data_files = {
+            k: str(ds_path / f"{k}.parquet")
+            for k in ("train", "validation", "calibration", "unseen_neg_eval")
+            if (ds_path / f"{k}.parquet").exists()
+        }
+        ds_dict = load_dataset("parquet", data_files=data_files)
+    elif ds_path.exists():
         ds_dict = load_from_disk(args.dataset_repo)
     else:
         ds_dict = load_dataset(args.dataset_repo)
@@ -304,8 +466,9 @@ def main():
         train_records = train_records.select(range(min(args.max_train_samples, len(train_records))))
     val_records = ds_dict["validation"]
 
-    # Stage 2 prioritizes rows with symmetry/negation pairs mixed with core replay
-    if args.stage == 2:
+    # Stage 2 auto-subsample ONLY if using raw Stage 0 corpus (skip for curated 02b_prepare_stage23_data corpus!)
+    is_curated_s2 = args.skip_stage2_auto_subsample or ("unseen_neg_eval" in ds_dict)
+    if args.stage == 2 and not is_curated_s2:
         try:
             alt_col = train_records["alt_question"]  # columnar access, no row scan
         except Exception:
@@ -316,7 +479,9 @@ def main():
         keep_other = rng.sample(other_idx, min(len(other_idx), max(len(sym_idx), 25000)))
         train_records = train_records.select(sym_idx + keep_other)
         if is_main:
-            print(f"[Stage 2] Symmetry dataset: {len(sym_idx):,} paired + {len(keep_other):,} replay rows.", flush=True)
+            print(f"[Stage 2] Auto-subsampled symmetry dataset: {len(sym_idx):,} paired + {len(keep_other):,} replay rows.", flush=True)
+    elif args.stage == 2 and is_main:
+        print(f"[Stage 2] Using full curated Stage 2 dataset ({len(train_records):,} train rows).", flush=True)
 
     train_ds = UnifiedDecisionDataset(train_records, shuffle_options=True, seed=args.seed + rank)
     val_ds = UnifiedDecisionDataset(val_records, shuffle_options=False)
@@ -334,6 +499,12 @@ def main():
         drop_last=True,
     )
     val_loader = DataLoader(val_ds, batch_size=args.batch_size * 2, shuffle=False, collate_fn=collator, num_workers=2)
+    unseen_neg_loader = None
+    if args.stage >= 2 and "unseen_neg_eval" in ds_dict and len(ds_dict["unseen_neg_eval"]) > 0:
+        unseen_neg_loader = DataLoader(
+            UnifiedDecisionDataset(ds_dict["unseen_neg_eval"], shuffle_options=False),
+            batch_size=args.batch_size * 2, shuffle=False, collate_fn=collator, num_workers=2,
+        )
 
     # 4. Separate LRs for pretrained backbone vs decision/loop head
     bb_params, head_params = [], []
@@ -344,7 +515,7 @@ def main():
             bb_params.append(p)
         else:
             head_params.append(p)
-    lr_mult = {1: 1.0, 2: 0.4, 3: 0.2}[args.stage]
+    lr_mult = {1: 1.0, 2: 0.4, 3: 0.25}[args.stage]
     param_groups = [
         {"params": bb_params, "lr": args.lr_backbone * lr_mult},
         {"params": head_params, "lr": args.lr_head * lr_mult},
@@ -379,11 +550,11 @@ def main():
         if is_main:
             print(f"[RESUME] Resumed at epoch={start_epoch}, global_step={global_step}, best_val_ds={best_val_ds:.2f}", flush=True)
 
-    # Stage-specific loss weights (scientifically grounded in our ablations!)
+    # Stage-specific loss weights (scientifically grounded + direct flipped-target negation CE!)
     stage_cfg = {
-        1: dict(alpha_hard=0.25, lambda_brier=0.0, lambda_sym=0.0, lambda_neg=0.0),
-        2: dict(alpha_hard=0.25, lambda_brier=0.25, lambda_sym=0.60, lambda_neg=0.80),
-        3: dict(alpha_hard=0.15, lambda_brier=0.80, lambda_sym=0.25, lambda_neg=0.40),
+        1: dict(alpha_hard=0.25, lambda_brier=0.0, lambda_sym=0.0, lambda_neg=0.0, lambda_neg_ce=0.0),
+        2: dict(alpha_hard=0.25, lambda_brier=0.25, lambda_sym=0.50, lambda_neg=0.80, lambda_neg_ce=0.65),
+        3: dict(alpha_hard=0.15, lambda_brier=0.80, lambda_sym=0.25, lambda_neg=0.40, lambda_neg_ce=0.35),
     }[args.stage]
 
     # 5. Training Loop
@@ -410,6 +581,8 @@ def main():
             opt_vmask = batch["option_valid_mask"].to(device, non_blocking=True)
             targets = batch["targets"].to(device, non_blocking=True)
             weights = batch["sample_weights"].to(device, non_blocking=True)
+            raw_soft = batch["soft_probs"].to(device, non_blocking=True)
+            raw_has_soft = batch["has_soft"].to(device, non_blocking=True)
 
             include_null = True if args.stage == 3 else batch["include_null"]
             soft_row_mask = None
@@ -421,8 +594,8 @@ def main():
                 )
             else:
                 # Per-row mask: mixed batches keep soft supervision on soft rows.
-                soft_targets = batch["soft_probs"].to(device, non_blocking=True)
-                soft_row_mask = batch["has_soft"].to(device, non_blocking=True)
+                soft_targets = raw_soft
+                soft_row_mask = raw_has_soft
                 valid_loss_mask = (
                     torch.cat([opt_vmask, torch.ones((opt_vmask.shape[0], 1), dtype=torch.bool, device=device)], dim=1)
                     if include_null
@@ -440,31 +613,52 @@ def main():
                 )
 
                 sym_pair = None
+                sym_vmask = None
                 neg_pair = None
+                neg_flipped_tgts = None
+                neg_flipped_soft = None
                 if args.stage >= 2 and "alt_batch" in batch:
                     ab = batch["alt_batch"]
                     alt_idx = batch["alt_indices"].to(device)
                     alt_is_neg = batch["alt_is_neg"].to(device)
+                    ab_vmask = ab["option_valid_mask"].to(device)
                     out_alt = model(
                         ab["state_q_ids"].to(device),
                         ab["option_ids"].to(device),
                         state_q_mask=ab["state_q_mask"].to(device),
                         option_tok_mask=ab["option_tok_mask"].to(device),
-                        option_valid_mask=ab["option_valid_mask"].to(device),
+                        option_valid_mask=ab_vmask,
                         include_null=include_null,
                         q_type=batch["alt_q_types"].to(device),
                     )
-                    k_min = min(out["logits"].shape[-1], out_alt["logits"].shape[-1])
+                    # Slice strictly over answer options (never mix padded or null slots into sym_pair)
+                    k_ans_min = min(opt_vmask.shape[1], ab_vmask.shape[1])
                     if (~alt_is_neg).any():
                         m = ~alt_is_neg
-                        sym_pair = (out["logits"][alt_idx[m]][:, :k_min],
-                                    out_alt["logits"][m][:, :k_min])
-                    if alt_is_neg.any():
-                        # Yes/No rows: options are [No, Yes] at indices 0/1 even
-                        # when the batch is padded to a larger K_max.
-                        m = alt_is_neg
-                        neg_pair = (out["logits"][alt_idx[m]][:, :2],
-                                    out_alt["logits"][m][:, :2])
+                        sym_pair = (
+                            out["logits"][alt_idx[m], :k_ans_min],
+                            out_alt["logits"][m, :k_ans_min],
+                        )
+                        sym_vmask = opt_vmask[alt_idx[m], :k_ans_min] & ab_vmask[m, :k_ans_min]
+
+                    # Negation pairs: strictly binary rows (valid_k == 2), sliced to [:2] even in mixed-K / Stage 3!
+                    is_bin_alt = (opt_vmask[alt_idx].sum(dim=-1) == 2) & (ab_vmask.sum(dim=-1) == 2)
+                    m_neg = alt_is_neg & is_bin_alt
+                    if m_neg.any():
+                        idx_neg = alt_idx[m_neg]
+                        neg_pair = (
+                            out["logits"][idx_neg, :2],
+                            out_alt["logits"][m_neg, :2],
+                        )
+                        t_orig = targets[idx_neg]
+                        valid_t = (t_orig == 0) | (t_orig == 1)
+                        neg_flipped_tgts = torch.where(valid_t, 1 - t_orig, torch.full_like(t_orig, -1))
+                        if raw_has_soft[idx_neg].any() and raw_soft.shape[-1] >= 2:
+                            sp_neg = torch.zeros((idx_neg.shape[0], 2), dtype=torch.float32, device=device)
+                            hs = raw_has_soft[idx_neg]
+                            sp_neg[hs, 0] = raw_soft[idx_neg[hs], 1].float()
+                            sp_neg[hs, 1] = raw_soft[idx_neg[hs], 0].float()
+                            neg_flipped_soft = sp_neg
 
                 loss_dict = decision_native_loss(
                     out["logits"],
@@ -474,7 +668,10 @@ def main():
                     valid_mask=valid_loss_mask,
                     sample_weights=weights,
                     sym_logits_pair=sym_pair,
+                    sym_valid_mask=sym_vmask,
                     neg_logits_pair=neg_pair,
+                    neg_flipped_targets=neg_flipped_tgts,
+                    neg_flipped_soft=neg_flipped_soft,
                     **stage_cfg,
                 )
                 loss = loss_dict["loss"] / args.grad_accum
@@ -499,7 +696,8 @@ def main():
                     print(
                         f"  [Ep {epoch+1}/{args.epochs} | Step {global_step}/{total_opt_steps}] "
                         f"loss={avg_l:.4f} (ce={loss_dict['ce']:.3f}, kl={loss_dict['kl']:.3f}, "
-                        f"brier={loss_dict['brier']:.3f}, sym={loss_dict['sym']:.3f}, neg={loss_dict['neg']:.3f}) "
+                        f"brier={loss_dict['brier']:.3f}, sym={loss_dict['sym']:.3f}, "
+                        f"neg={loss_dict['neg']:.3f}, neg_ce={loss_dict['neg_ce']:.3f}) "
                         f"| lr={scheduler.get_last_lr()[0]:.2e} | {elapsed_h:.2f}h",
                         flush=True,
                     )
@@ -519,10 +717,16 @@ def main():
                 if should_eval or time_up:
                     ddp_barrier()
                 if (should_eval or time_up) and is_main:
-                    val_m = evaluate_val(model_raw, val_loader, device)
+                    val_m = evaluate_val(
+                        model_raw, val_loader, device,
+                        eval_with_decline=(args.stage == 3),
+                        unseen_neg_loader=unseen_neg_loader,
+                    )
                     print(f"  [VAL step {global_step}] {json.dumps(val_m)}", flush=True)
-                    if val_m["decision_score"] > best_val_ds:
-                        best_val_ds = val_m["decision_score"]
+                    sel = selection_score(val_m, args.stage)
+                    if sel > best_val_ds:
+                        best_val_ds = sel
+                        val_m = {**val_m, "selection_score": round(sel, 3)}
                         best_dir = out_dir / "best"
                         model_raw.save_zenu(best_dir, extra_meta={"stage": args.stage, "step": global_step, "val": val_m})
                         tokenizer.save_pretrained(str(best_dir))
@@ -544,7 +748,8 @@ def main():
                     )
                     upload_checkpoint_to_hf(
                         latest_dir, args.hf_repo_id,
-                        f"Stage {args.stage} step {global_step} (best_val_ds={best_val_ds:.2f})"
+                        f"Stage {args.stage} step {global_step} (best_val_ds={best_val_ds:.2f})",
+                        private=(not args.public_hf_repo),
                     )
 
                 if should_eval or should_save or time_up:
@@ -562,11 +767,19 @@ def main():
     ddp_barrier()
     if is_main and not stop_early:
         final_dir = out_dir / "final"
-        val_m = evaluate_val(model_raw, val_loader, device)
+        val_m = evaluate_val(
+            model_raw, val_loader, device,
+            eval_with_decline=(args.stage == 3),
+            unseen_neg_loader=unseen_neg_loader,
+        )
         print(f"=== Stage {args.stage} Complete | Final Val: {json.dumps(val_m)} ===", flush=True)
         model_raw.save_zenu(final_dir, extra_meta={"stage": args.stage, "step": global_step, "val": val_m})
         tokenizer.save_pretrained(str(final_dir))
-        upload_checkpoint_to_hf(final_dir, args.hf_repo_id, f"Stage {args.stage} FINAL (val_ds={val_m['decision_score']:.2f})")
+        upload_checkpoint_to_hf(
+            final_dir, args.hf_repo_id,
+            f"Stage {args.stage} FINAL (val_ds={val_m['decision_score']:.2f})",
+            private=(not args.public_hf_repo),
+        )
     ddp_barrier()
     cleanup_ddp()
 
