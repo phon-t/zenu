@@ -315,7 +315,7 @@ def evaluate_val(
     if eval_with_decline and all_probs_dec:
         dec_m = aa_decision_score(torch.cat(all_probs_dec, dim=0), torch.cat(all_tgts_dec, dim=0), has_decline=True)
         res["with_decline_ds"] = dec_m["decision_score"]
-        res["with_decline_abst_pct"] = dec_m["abstention_rate_pct"]
+        res["with_decline_abst_pct"] = dec_m["abstention_pct"]
         res["mean_null_prob_pct"] = round(100.0 * null_probs_sum / max(null_count, 1), 2)
 
     # Optional unseen-phrasing negation check during Stage 2/3
