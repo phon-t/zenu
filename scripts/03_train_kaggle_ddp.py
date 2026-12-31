@@ -117,22 +117,19 @@ def student_aware_abstention_targets(
     batch: Dict,
     device: torch.device,
     margin_threshold: float = 0.65,
+    hard_answerable_peak: float = 0.94,
 ) -> torch.Tensor:
     """
-    Stage 3 Student-Aware Abstention target builder (FIXED: respects per-row allow_student_abstention!).
+    Stage 3 / Stage 3.5 Student-Aware Abstention & Grounding target builder.
 
-    Three clean regimes so null_option_vec wakes up WITHOUT hurting answerable scores:
-      1. Explicit Decline / Unanswerable rows (g == K, e.g. SQuAD-v2 unanswerable MCQ):
-           -> Strong Decline target (0.92 on slot K, 0.08 smoothed across valid options).
-      2. Answerable in-context rows (allow_student_abstention == False, e.g. DecisionBank,
-         contrastive SQuAD-v2 answerable MCQ, When2Call, MNLI, BoolQ, Paperclip):
-           -> ZERO Decline mass! Uses original teacher soft_probs (if present) or smoothed
-              gold one-hot (0.94 on gold, 0.06 on distractors, 0.00 on Decline slot K; softened fix #5).
-      3. Closed-book / epistemic rows (allow_student_abstention == True and 0 <= g < K,
-         e.g. MMLU auxiliary_train):
-           -> Probes the student itself! If student gets it wrong -> 0.85 Decline;
-              if right but low-confidence (< margin_threshold) -> 0.35 Decline;
-              if right and confident -> 0.92 gold / 0.04 Decline.
+    Supports both Stage 3 (`allow_student_abstention`) and Stage 3.5 (`grounding_mode`):
+      - grounding_mode == 0 (answerable in-context): ZERO Decline mass! Uses teacher soft_probs
+        or smoothed gold (`hard_answerable_peak` on gold, rest split on distractors, `0.0` on Decline).
+      - grounding_mode == 1 or g == K (explicit unanswerable): 0.92 Decline, 0.08/valid_k options.
+      - grounding_mode == 2 (closed-book epistemic): probes the student itself (0.85 Decline if wrong,
+        0.35 if right & low margin, 0.04 if right & confident).
+      - grounding_mode == 3 (Stage 3.5 mismatched/empty state): 0.88 Decline, 0.12/valid_k options
+        (paired with answer-only uniform 1/K loss in decision_native_loss!).
     """
     model_raw.eval()
     sq_ids = batch["state_q_ids"].to(device, non_blocking=True)
@@ -147,13 +144,17 @@ def student_aware_abstention_targets(
         "allow_student_abstention",
         torch.zeros(tgts.shape[0], dtype=torch.bool),
     ).to(device, non_blocking=True)
+    gmode = batch.get(
+        "grounding_mode",
+        torch.zeros(tgts.shape[0], dtype=torch.long),
+    ).to(device, non_blocking=True)
 
     B = tgts.shape[0]
     K = opt_vmask.shape[1]
     new_soft = torch.zeros((B, K + 1), dtype=torch.float32, device=device)
 
     # Only run the student probe forward if at least one row needs closed-book probing
-    needs_probe = allow_abst & (tgts >= 0) & (tgts < K)
+    needs_probe = ((gmode == 2) | ((gmode == 0) & allow_abst)) & (tgts >= 0) & (tgts < K)
     pred_p = torch.zeros(B, dtype=torch.float32, device=device)
     pred_idx = torch.zeros(B, dtype=torch.long, device=device)
     if needs_probe.any():
@@ -168,19 +169,23 @@ def student_aware_abstention_targets(
             )
         probs = out["probs"].float()  # [B, K+1]
         ans_p = probs[:, :K]
-        # Renormalize answer-only probs so student confidence isn't depressed by early null mass
         ans_p = ans_p / ans_p.sum(dim=-1, keepdim=True).clamp(min=1e-7)
         pred_p, pred_idx = ans_p.max(dim=-1)
 
     for i in range(B):
         g = int(tgts[i].item())
+        gm = int(gmode[i].item())
         valid_k = max(int(opt_vmask[i].sum().item()), 1)
 
-        if g == K:
+        if gm == 3:
+            # Stage 3.5 ungrounded mismatched/empty state -> strong Decline + uniform residual
+            new_soft[i, K] = 0.88
+            new_soft[i, :valid_k] = 0.12 / valid_k
+        elif gm == 1 or g == K:
             # Explicit unanswerable / Decline gold item -> strong Decline target
             new_soft[i, K] = 0.92
             new_soft[i, :valid_k] = 0.08 / valid_k
-        elif not bool(allow_abst[i].item()):
+        elif gm == 0 and not bool(allow_abst[i].item()):
             # Answerable in-context item -> NEVER push mass onto Decline!
             if bool(has_soft[i].item()) and orig_soft[i, :valid_k].sum().item() > 1e-6:
                 sp = orig_soft[i, :valid_k].float()
@@ -190,8 +195,9 @@ def student_aware_abstention_targets(
                 if valid_k == 1:
                     new_soft[i, 0] = 1.0
                 else:
-                    new_soft[i, :valid_k] = 0.06 / (valid_k - 1)
-                    new_soft[i, g] = 0.94
+                    rem = max(0.0, 1.0 - hard_answerable_peak) / (valid_k - 1)
+                    new_soft[i, :valid_k] = rem
+                    new_soft[i, g] = hard_answerable_peak
                 new_soft[i, K] = 0.0
             else:
                 new_soft[i, K] = 0.92
@@ -229,14 +235,37 @@ def student_aware_abstention_targets(
     return new_soft
 
 
+def compute_binary_auroc(scores: list, labels: list) -> float:
+    """Exact rank-based ROC-AUC (Mann-Whitney U) with tie averaging, zero external deps."""
+    n_pos = sum(1 for y in labels if y == 1)
+    n_neg = len(labels) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    order = sorted(range(len(scores)), key=lambda i: scores[i])
+    ranks = [0.0] * len(scores)
+    i = 0
+    while i < len(order):
+        j = i + 1
+        while j < len(order) and scores[order[j]] == scores[order[i]]:
+            j += 1
+        avg_r = 0.5 * (i + 1 + j)
+        for k in range(i, j):
+            ranks[order[k]] = avg_r
+        i = j
+    pos_rank_sum = sum(ranks[idx] for idx, y in enumerate(labels) if y == 1)
+    return float((pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
 @torch.no_grad()
 def selection_score(val_m: Dict, stage: int) -> float:
-    """Fix #4: joint best-checkpoint metric. Stage 3 must not pick a checkpoint
-    from before abstention wakes, so blend with_decline_ds; penalize unseen
-    negation fail-to-flip in stages >=2. Final checkpoint is always saved too."""
+    """Joint best-checkpoint metric across DS, with-decline DS, negation, and grounding AUROC."""
     ds = float(val_m.get("decision_score", 0.0))
     score = ds
-    if stage >= 3 and "with_decline_ds" in val_m:
+    if stage == 35 and "with_decline_ds" in val_m:
+        score = 0.45 * ds + 0.45 * float(val_m["with_decline_ds"])
+        if "grounding_null_auroc" in val_m:
+            score += 8.0 * (float(val_m["grounding_null_auroc"]) - 0.5)
+    elif stage >= 3 and "with_decline_ds" in val_m:
         score = 0.5 * ds + 0.5 * float(val_m["with_decline_ds"])
     if stage >= 2 and "unseen_neg_fail_to_flip_pct" in val_m:
         score -= 0.05 * float(val_m["unseen_neg_fail_to_flip_pct"])
@@ -251,6 +280,7 @@ def evaluate_val(
     max_batches: int = 160,
     eval_with_decline: bool = False,
     unseen_neg_loader=None,
+    grounding_eval_loader=None,
 ) -> Dict[str, float]:
     model_raw.eval()
     all_probs, all_tgts = [], []
@@ -318,7 +348,7 @@ def evaluate_val(
         res["with_decline_abst_pct"] = dec_m["abstention_pct"]
         res["mean_null_prob_pct"] = round(100.0 * null_probs_sum / max(null_count, 1), 2)
 
-    # Optional unseen-phrasing negation check during Stage 2/3
+    # Optional unseen-phrasing negation check during Stage 2/3/35
     if unseen_neg_loader is not None:
         n_tot, n_fail, n_both = 0, 0, 0
         comp_sum = 0.0
@@ -362,6 +392,44 @@ def evaluate_val(
             res["unseen_neg_both_correct_pct"] = round(100.0 * n_both / n_tot, 2)
             res["unseen_neg_comp_err_pp"] = round(100.0 * comp_sum / n_tot, 2)
 
+    # Optional Stage 3.5 grounding check: real val vs mismatched/empty-state twins
+    if grounding_eval_loader is not None:
+        null_scores, is_ungr_labels = [], []
+        ungr_null_sum, ungr_argmax_null, ungr_ans_conf_sum, ungr_n = 0.0, 0, 0.0, 0
+        for batch in grounding_eval_loader:
+            sq_ids = batch["state_q_ids"].to(device, non_blocking=True)
+            sq_mask = batch["state_q_mask"].to(device, non_blocking=True)
+            opt_ids = batch["option_ids"].to(device, non_blocking=True)
+            opt_tmask = batch["option_tok_mask"].to(device, non_blocking=True)
+            opt_vmask = batch["option_valid_mask"].to(device, non_blocking=True)
+            gmode = batch["grounding_mode"]
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
+                od = model_raw(
+                    sq_ids, opt_ids,
+                    state_q_mask=sq_mask, option_tok_mask=opt_tmask,
+                    option_valid_mask=opt_vmask, include_null=True,
+                    q_type=batch["q_types"].to(device),
+                )
+            probs_d = od["probs"].float().cpu()
+            raw_ans = od["logits"][:, :-1].float().cpu().masked_fill(~batch["option_valid_mask"], -1e4)
+            probs_ans = F.softmax(raw_ans, dim=-1)
+            for j in range(probs_d.shape[0]):
+                p_null = float(probs_d[j, -1].item())
+                ungr = 1 if int(gmode[j].item()) == 3 else 0
+                null_scores.append(p_null)
+                is_ungr_labels.append(ungr)
+                if ungr == 1:
+                    ungr_n += 1
+                    ungr_null_sum += p_null
+                    if int(probs_d[j].argmax().item()) == probs_d.shape[1] - 1:
+                        ungr_argmax_null += 1
+                    ungr_ans_conf_sum += float(probs_ans[j].max().item())
+        if ungr_n > 0:
+            res["grounding_null_auroc"] = round(compute_binary_auroc(null_scores, is_ungr_labels), 4)
+            res["ungrounded_mean_null_pct"] = round(100.0 * ungr_null_sum / ungr_n, 2)
+            res["ungrounded_argmax_null_pct"] = round(100.0 * ungr_argmax_null / ungr_n, 2)
+            res["ungrounded_mean_conf_pct"] = round(100.0 * ungr_ans_conf_sum / ungr_n, 2)
+
     model_raw.train()
     return res
 
@@ -370,14 +438,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", type=str, default="ettin85m", choices=["ettin85m", "zenu60m", "zenu95m"])
     ap.add_argument("--backbone_id", type=str, default="jhu-clsp/ettin-encoder-68m")
-    ap.add_argument("--stage", type=int, default=1, choices=[1, 2, 3])
+    ap.add_argument("--stage", type=int, default=1, choices=[1, 2, 3, 35])
     ap.add_argument("--dataset_repo", type=str, required=True, help="HF dataset repo or local path")
     ap.add_argument("--init_from_hf", type=str, default="", help="Load weights from prior stage HF repo/dir")
     ap.add_argument("--resume_from_hf", type=str, default="", help="Resume exact step+optimizer from HF repo/dir")
     ap.add_argument("--hf_repo_id", type=str, default="", help="Destination HF model repo for auto-sync")
     ap.add_argument("--output_dir", type=str, default="./checkpoints/zenu")
     ap.add_argument("--epochs", type=int, default=2)
-    ap.add_argument("--batch_size", type=int, default=8, help="Per-GPU micro-batch size (8 fits T4 16GB at 1024 ctx)")
+    ap.add_argument("--batch_size", type=int, default=8, help="Per-GPU micro-batch size (8 fits T4 16GB at 1024-1536 ctx)")
     ap.add_argument("--grad_accum", type=int, default=4)
     ap.add_argument("--max_state_len", type=int, default=1024)
     ap.add_argument("--max_opt_len", type=int, default=64)
@@ -453,7 +521,7 @@ def main():
     if ds_path.exists() and (ds_path / "train.parquet").exists():
         data_files = {
             k: str(ds_path / f"{k}.parquet")
-            for k in ("train", "validation", "calibration", "unseen_neg_eval")
+            for k in ("train", "validation", "calibration", "unseen_neg_eval", "grounding_eval")
             if (ds_path / f"{k}.parquet").exists()
         }
         ds_dict = load_dataset("parquet", data_files=data_files)
@@ -506,6 +574,12 @@ def main():
             UnifiedDecisionDataset(ds_dict["unseen_neg_eval"], shuffle_options=False),
             batch_size=args.batch_size, shuffle=False, collate_fn=collator, num_workers=2,
         )
+    grounding_eval_loader = None
+    if args.stage >= 3 and "grounding_eval" in ds_dict and len(ds_dict["grounding_eval"]) > 0:
+        grounding_eval_loader = DataLoader(
+            UnifiedDecisionDataset(ds_dict["grounding_eval"], shuffle_options=False),
+            batch_size=args.batch_size, shuffle=False, collate_fn=collator, num_workers=2,
+        )
 
     # 4. Separate LRs for pretrained backbone vs decision/loop head
     bb_params, head_params = [], []
@@ -516,7 +590,7 @@ def main():
             bb_params.append(p)
         else:
             head_params.append(p)
-    lr_mult = {1: 1.0, 2: 0.4, 3: 0.25}[args.stage]
+    lr_mult = {1: 1.0, 2: 0.4, 3: 0.25, 35: 0.20}[args.stage]
     param_groups = [
         {"params": bb_params, "lr": args.lr_backbone * lr_mult},
         {"params": head_params, "lr": args.lr_head * lr_mult},
@@ -551,11 +625,12 @@ def main():
         if is_main:
             print(f"[RESUME] Resumed at epoch={start_epoch}, global_step={global_step}, best_val_ds={best_val_ds:.2f}", flush=True)
 
-    # Stage-specific loss weights (scientifically grounded + direct flipped-target negation CE!)
+    # Stage-specific loss weights
     stage_cfg = {
-        1: dict(alpha_hard=0.25, lambda_brier=0.0, lambda_sym=0.0, lambda_neg=0.0, lambda_neg_ce=0.0),
-        2: dict(alpha_hard=0.25, lambda_brier=0.25, lambda_sym=0.50, lambda_neg=0.80, lambda_neg_ce=0.65),
-        3: dict(alpha_hard=0.15, lambda_brier=0.80, lambda_sym=0.25, lambda_neg=0.40, lambda_neg_ce=0.35),
+        1: dict(alpha_hard=0.25, lambda_brier=0.0, lambda_sym=0.0, lambda_neg=0.0, lambda_neg_ce=0.0, lambda_ungrounded_unif=0.0),
+        2: dict(alpha_hard=0.25, lambda_brier=0.25, lambda_sym=0.50, lambda_neg=0.80, lambda_neg_ce=0.65, lambda_ungrounded_unif=0.0),
+        3: dict(alpha_hard=0.15, lambda_brier=0.80, lambda_sym=0.25, lambda_neg=0.40, lambda_neg_ce=0.35, lambda_ungrounded_unif=0.0),
+        35: dict(alpha_hard=0.15, lambda_brier=0.50, lambda_sym=0.25, lambda_neg=0.45, lambda_neg_ce=0.40, lambda_ungrounded_unif=0.65),
     }[args.stage]
 
     # 5. Training Loop
@@ -584,17 +659,22 @@ def main():
             weights = batch["sample_weights"].to(device, non_blocking=True)
             raw_soft = batch["soft_probs"].to(device, non_blocking=True)
             raw_has_soft = batch["has_soft"].to(device, non_blocking=True)
+            gmode = batch.get("grounding_mode", torch.zeros(targets.shape[0], dtype=torch.long)).to(device, non_blocking=True)
 
-            include_null = True if args.stage == 3 else batch["include_null"]
+            is_abst_stage = args.stage >= 3
+            include_null = True if is_abst_stage else batch["include_null"]
+            ungrounded_mask = (gmode == 3) if args.stage == 35 else None
             soft_row_mask = None
-            if args.stage == 3:
-                soft_targets = student_aware_abstention_targets(model_raw, batch, device)
+            if is_abst_stage:
+                hard_peak = 0.92 if args.stage == 35 else 0.94
+                soft_targets = student_aware_abstention_targets(
+                    model_raw, batch, device, hard_answerable_peak=hard_peak
+                )
                 soft_row_mask = torch.ones(targets.shape[0], dtype=torch.bool, device=device)
                 valid_loss_mask = torch.cat(
                     [opt_vmask, torch.ones((opt_vmask.shape[0], 1), dtype=torch.bool, device=device)], dim=1
                 )
             else:
-                # Per-row mask: mixed batches keep soft supervision on soft rows.
                 soft_targets = raw_soft
                 soft_row_mask = raw_has_soft
                 valid_loss_mask = (
@@ -646,7 +726,6 @@ def main():
                         include_null=include_null,
                         q_type=batch["alt_q_types"].to(device),
                     )
-                    # Slice strictly over answer options (never mix padded or null slots into sym_pair)
                     k_ans_min = min(opt_vmask.shape[1], ab_vmask.shape[1])
                     if (~alt_is_neg).any():
                         m = ~alt_is_neg
@@ -656,7 +735,6 @@ def main():
                         )
                         sym_vmask = opt_vmask[alt_idx[m], :k_ans_min] & ab_vmask[m, :k_ans_min]
 
-                    # Negation pairs: strictly binary rows (valid_k == 2), sliced to [:2] even in mixed-K / Stage 3!
                     is_bin_alt = (opt_vmask[alt_idx].sum(dim=-1) == 2) & (ab_vmask.sum(dim=-1) == 2)
                     m_neg = alt_is_neg & is_bin_alt
                     if m_neg.any():
@@ -677,7 +755,7 @@ def main():
 
                 loss_dict = decision_native_loss(
                     out["logits"],
-                    hard_targets=None if args.stage == 3 else targets,
+                    hard_targets=None if is_abst_stage else targets,
                     soft_targets=soft_targets,
                     soft_row_mask=soft_row_mask,
                     valid_mask=valid_loss_mask,
@@ -687,6 +765,8 @@ def main():
                     neg_logits_pair=neg_pair,
                     neg_flipped_targets=neg_flipped_tgts,
                     neg_flipped_soft=neg_flipped_soft,
+                    ungrounded_mask=ungrounded_mask,
+                    has_null_slot=include_null,
                     **stage_cfg,
                 )
                 loss = loss_dict["loss"] / args.grad_accum
@@ -714,7 +794,8 @@ def main():
                         f"  [Ep {epoch+1}/{args.epochs} | Step {global_step}/{total_opt_steps}] "
                         f"loss={avg_l:.4f} (ce={loss_dict['ce']:.3f}, kl={loss_dict['kl']:.3f}, "
                         f"brier={loss_dict['brier']:.3f}, sym={loss_dict['sym']:.3f}, "
-                        f"neg={loss_dict['neg']:.3f}, neg_ce={loss_dict['neg_ce']:.3f}) "
+                        f"neg={loss_dict['neg']:.3f}, neg_ce={loss_dict['neg_ce']:.3f}, "
+                        f"unif={loss_dict['unif']:.3f}) "
                         f"| lr={scheduler.get_last_lr()[0]:.2e} | {elapsed_h:.2f}h",
                         flush=True,
                     )
@@ -736,8 +817,9 @@ def main():
                 if (should_eval or time_up) and is_main:
                     val_m = evaluate_val(
                         model_raw, val_loader, device,
-                        eval_with_decline=(args.stage == 3),
+                        eval_with_decline=(args.stage >= 3),
                         unseen_neg_loader=unseen_neg_loader,
+                        grounding_eval_loader=grounding_eval_loader,
                     )
                     print(f"  [VAL step {global_step}] {json.dumps(val_m)}", flush=True)
                     sel = selection_score(val_m, args.stage)
@@ -786,8 +868,9 @@ def main():
         final_dir = out_dir / "final"
         val_m = evaluate_val(
             model_raw, val_loader, device,
-            eval_with_decline=(args.stage == 3),
+            eval_with_decline=(args.stage >= 3),
             unseen_neg_loader=unseen_neg_loader,
+            grounding_eval_loader=grounding_eval_loader,
         )
         print(f"=== Stage {args.stage} Complete | Final Val: {json.dumps(val_m)} ===", flush=True)
         model_raw.save_zenu(final_dir, extra_meta={"stage": args.stage, "step": global_step, "val": val_m})

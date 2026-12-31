@@ -198,6 +198,9 @@ class DecisionCollator:
         enc["allow_student_abstention"] = torch.tensor(
             [bool(b.get("allow_student_abstention", False)) for b in batch], dtype=torch.bool
         )
+        enc["grounding_mode"] = torch.tensor(
+            [int(b.get("grounding_mode", 0)) for b in batch], dtype=torch.long
+        )
         # Per-row q_types: mixed batches must keep each row's own temperature.
         # "q_type" (scalar) is kept only for backward-compatible callers.
         enc["q_types"] = torch.tensor(q_types, dtype=torch.long)

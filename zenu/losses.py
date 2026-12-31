@@ -127,18 +127,23 @@ def decision_native_loss(
     neg_logits_pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     neg_flipped_targets: Optional[torch.Tensor] = None,
     neg_flipped_soft: Optional[torch.Tensor] = None,
+    ungrounded_mask: Optional[torch.Tensor] = None,
+    has_null_slot: bool = False,
     alpha_hard: float = 0.25,
     skew_alpha: float = 0.10,
     lambda_brier: float = 0.0,
     lambda_sym: float = 0.0,
     lambda_neg: float = 0.0,
     lambda_neg_ce: float = 0.60,
+    lambda_ungrounded_unif: float = 0.0,
 ) -> Dict[str, torch.Tensor]:
     """
     Staged Decision-Native Loss (STRICTLY FP32 under T4 FP16 autocast):
       - Stage 1: lambda_brier=0, lambda_sym=0, lambda_neg=0 (pure Skew-KL + CE so accuracy groks!)
       - Stage 2: enable lambda_sym=0.5, lambda_neg=0.8, lambda_neg_ce=0.65, lambda_brier=0.25
       - Stage 3: enable lambda_brier=0.8 + Student-Aware Abstention soft targets + negation replay
+      - Stage 3.5: dual-mode grounding — Decline=0.88 on [K+1] AND uniform 1/K on answer-only [:K]
+                   via lambda_ungrounded_unif (breaks 77.6% empty-state confidence shortcut!)
     """
     logits = logits.float()
     if valid_mask is not None:
@@ -241,12 +246,34 @@ def decision_native_loss(
             if neg_terms:
                 neg_ce_loss = sum(neg_terms) / len(neg_terms)
 
+    # Stage 3.5: Answer-only uniform entropy + Brier regularization on ungrounded rows.
+    # Forces softmax(z_1..z_K) -> 1/valid_k even when include_null=False at OOD inference!
+    unif_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
+    if lambda_ungrounded_unif > 0.0 and ungrounded_mask is not None and ungrounded_mask.any():
+        um = ungrounded_mask.bool()
+        ans_logits = logits[um, :-1] if (has_null_slot and K > 1) else logits[um]
+        if valid_mask is not None:
+            ans_vm = valid_mask[um, :-1] if (has_null_slot and K > 1) else valid_mask[um]
+            ans_logits = ans_logits.masked_fill(~ans_vm, -1e4)
+            vm_f = ans_vm.float()
+        else:
+            vm_f = torch.ones_like(ans_logits)
+        denom = vm_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        u = vm_f / denom  # uniform 1/valid_k
+        log_p_ans = F.log_softmax(ans_logits, dim=-1)
+        p_ans = log_p_ans.exp()
+        # KL(u || p_ans) + Brier(p_ans, u)
+        kl_u = (u * (u.clamp(min=1e-7).log() - log_p_ans) * vm_f).sum(dim=-1)
+        brier_u = ((p_ans - u).pow(2) * vm_f).sum(dim=-1)
+        unif_loss = (0.5 * kl_u + 0.5 * brier_u).mean()
+
     total = (
         distill_loss
         + lambda_brier * brier_loss
         + lambda_sym * sym_loss
         + lambda_neg * neg_loss
         + lambda_neg_ce * neg_ce_loss
+        + lambda_ungrounded_unif * unif_loss
     )
     return {
         "loss": total,
@@ -256,4 +283,5 @@ def decision_native_loss(
         "sym": sym_loss.detach(),
         "neg": neg_loss.detach(),
         "neg_ce": neg_ce_loss.detach(),
+        "unif": unif_loss.detach(),
     }

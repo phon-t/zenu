@@ -29,6 +29,8 @@ from .dataset_schema import (
     WHEN2CALL_OPTIONS,
     _WHEN2CALL_CATEGORY_TO_IDX,
     _maybe_json,
+    classify_when2call_response,
+    make_record,
     parse_qtype,
 )
 
@@ -231,8 +233,26 @@ def parse_evalsafe_onet_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def format_when2call_state(user_turns_text: str, tools_text: str) -> str:
+    """
+    Put Conversation FIRST and Available Tools SECOND so long tool schemas
+    (29% of When2Call test/mcq exceed 3,200 chars!) NEVER truncate the user query!
+    """
+    return f"Conversation:\n{user_turns_text.strip()}\n\nAvailable Tools:\n{tools_text.strip()}"
+
+
+def reformat_when2call_state(state: str) -> str:
+    """Convert legacy 'Available Tools:\\n...\\n\\nConversation:\\n...' states to Conversation-first."""
+    s = str(state or "")
+    marker = "\n\nConversation:\n"
+    if s.startswith("Available Tools:\n") and marker in s:
+        tools_part, conv_part = s[len("Available Tools:\n") :].split(marker, 1)
+        return format_when2call_state(conv_part, tools_part)
+    return s
+
+
 def parse_when2call_test_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Parse nvidia/When2Call (config='test', split='mcq' or 'llm_judge') matching train_sft prompt format."""
+    """Parse nvidia/When2Call (config='test', split='mcq' or 'llm_judge') with Conversation FIRST."""
     q_user = str(row.get("question") or "").strip()
     ans = str(row.get("correct_answer") or "").strip().lower()
     if not q_user or ans not in _WHEN2CALL_CATEGORY_TO_IDX:
@@ -240,7 +260,7 @@ def parse_when2call_test_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     target = _WHEN2CALL_CATEGORY_TO_IDX[ans]
     tools = _maybe_json(row.get("tools")) or []
     tools_text = json.dumps(tools, ensure_ascii=False) if not isinstance(tools, str) else tools
-    state = f"Available Tools:\n{tools_text}\n\nConversation:\nuser: {q_user}"
+    state = format_when2call_state(f"user: {q_user}", tools_text)
     return {
         "id": str(row.get("uuid") or row.get("source_id") or ""),
         "source": "when2call_test",
@@ -256,6 +276,42 @@ def parse_when2call_test_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "correct_answer": ans,
         },
     }
+
+
+def parse_when2call_pref_row(row: Dict[str, Any], rec_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Parse nvidia/When2Call (config='train_pref', split='train', 9,000 rows).
+    Uses chosen_response to derive the 4-way routing label (balanced across tool_call,
+    request_for_info, cannot_answer, direct) and puts Conversation BEFORE Available Tools.
+    """
+    messages = _maybe_json(row.get("messages")) or []
+    if not isinstance(messages, list):
+        return None
+    user_turns: List[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "")).lower()
+        content = str(msg.get("content") or "").strip()
+        if role in ("user", "system") and content:
+            user_turns.append(f"{role}: {content}")
+    if not user_turns:
+        return None
+
+    chosen = _maybe_json(row.get("chosen_response"))
+    chosen_text = str(chosen.get("content") if isinstance(chosen, dict) else (chosen or "")).strip()
+    if not chosen_text:
+        return None
+    target = classify_when2call_response(chosen_text)
+
+    tools = _maybe_json(row.get("tools")) or []
+    tools_text = json.dumps(tools, ensure_ascii=False) if not isinstance(tools, str) else tools
+    state = format_when2call_state("\n".join(user_turns), tools_text)
+    return make_record(
+        rec_id, "when2call_pref", QTYPE_CHOICE, state,
+        "What is the best next action for the assistant?",
+        list(WHEN2CALL_OPTIONS), target,
+    )
 
 
 # ---------------------------------------------------------------------------

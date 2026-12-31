@@ -427,7 +427,8 @@ def main():
     )
     ap.add_argument("--val_dataset", type=str, default="", help="Optional Stage 0 corpus path/parquet for unseen-phrasing negation probe")
     ap.add_argument("--max_items", type=int, default=0, help="0 = full benchmark; >0 caps each benchmark for quick test")
-    ap.add_argument("--max_state_len", type=int, default=1024)
+    ap.add_argument("--max_state_len", type=int, default=1536)
+    ap.add_argument("--evalsafe_max_len", type=int, default=2560, help="EvalSafe-O*NET reports average ~10K chars (~2,300 tok)")
     ap.add_argument("--also_eval_decline", action="store_true", help="Also run each benchmark with include_null=True")
     ap.add_argument("--no_cpu_bf16", action="store_true", help="Disable CPU bf16 autocast (run strict fp32)")
     ap.add_argument("--temp_override", type=float, default=0.0, help="Optional global temperature override (e.g. 1.26)")
@@ -461,6 +462,7 @@ def main():
         "device": str(device),
         "cpu_bf16": scorer.cpu_bf16,
         "max_state_len": args.max_state_len,
+        "evalsafe_max_len": args.evalsafe_max_len,
         "model_temps": [round(float(t), 4) for t in model.log_temps.exp().tolist()],
         "temp_override": args.temp_override if args.temp_override > 0 else None,
         "benchmarks": {},
@@ -496,17 +498,23 @@ def main():
         if args.max_items > 0:
             records = records[: args.max_items]
 
-        report["benchmarks"][bm] = run_benchmark(
-            bm, records, scorer, out_dir,
-            include_null=False,
-            run_perm_sym=(bm == "opendecisions"),
-        )
-        if args.also_eval_decline:
-            report["benchmarks"][f"{bm}_with_decline"] = run_benchmark(
+        prev_len = scorer.max_state_len
+        if bm == "evalsafe":
+            scorer.max_state_len = args.evalsafe_max_len
+        try:
+            report["benchmarks"][bm] = run_benchmark(
                 bm, records, scorer, out_dir,
-                include_null=True,
-                run_perm_sym=False,
+                include_null=False,
+                run_perm_sym=(bm == "opendecisions"),
             )
+            if args.also_eval_decline:
+                report["benchmarks"][f"{bm}_with_decline"] = run_benchmark(
+                    bm, records, scorer, out_dir,
+                    include_null=True,
+                    run_perm_sym=False,
+                )
+        finally:
+            scorer.max_state_len = prev_len
 
     if args.val_dataset:
         report["unseen_negation_probe"] = run_unseen_negation_probe(args.val_dataset, scorer, out_dir)
