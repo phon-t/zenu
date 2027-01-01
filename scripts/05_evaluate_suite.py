@@ -183,7 +183,7 @@ def main():
         od = report["open_decisions"]
         lat = report["latency"]
         card = f"""---
-license: apache-2.0
+license: cc-by-nc-sa-4.0
 tags:
   - decision-model
   - system-one

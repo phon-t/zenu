@@ -97,6 +97,6 @@ _engine: Optional[DecisionEngine] = None
 def decide_endpoint(req: DecideRequest):
     global _engine
     if _engine is None:
-        model_id = os.environ.get("ZENU_MODEL", "./release/zenu-ettin85m-v1")
+        model_id = os.environ.get("ZENU_MODEL", "Phon-t/Zenu-85M-v2")
         _engine = DecisionEngine(model_id)
     return _engine.decide(req)

@@ -1,14 +1,14 @@
 """
-Kaggle 2x T4 Autonomous Kernel Runner Template (for Muse).
+Kaggle 2x T4 DDP Kernel Runner Template for Zenu.
 
-Muse edits the `CONFIG` block below (or generates a stage-specific copy), sets
-`HF_TOKEN` in Kaggle Secrets (or env), and pushes via `kaggle kernels push -p kaggle/`.
+Edit the `CONFIG` block below, set `HF_TOKEN` in Kaggle Secrets (or env), and
+push via `kaggle kernels push -p kaggle/`.
 This script:
-  1. Verifies 2x T4 GPUs are attached.
-  2. Clones the user's GitHub repo containing `zenu_kaggle_kit`.
-  3. Installs T4-safe dependencies (explicitly avoiding FlashAttention-2).
-  4. Launches the requested stage (0=dataset, 0b=distill, 1/2/3=DDP train, 4=soup, 5=eval).
-  5. Syncs all checkpoints & logs to HuggingFace Hub so nothing is lost at 12h timeout.
+  1. Verifies 2x NVIDIA T4 GPUs are attached (skipped for CPU-only stages).
+  2. Clones the Zenu repository from GitHub.
+  3. Installs T4-safe dependencies (avoiding FlashAttention-2 / BF16).
+  4. Launches the requested stage (0=dataset, 0b=distill, 1/2/3/35/4=DDP train, soup, eval).
+  5. Syncs checkpoints & logs to HuggingFace Hub before Kaggle's 12h timeout.
 """
 
 import os
@@ -17,11 +17,11 @@ import subprocess
 import sys
 
 # ============================================================================
-# MUSE: EDIT ONLY THIS BLOCK FOR EACH KAGGLE RUN
+# CONFIGURATION — EDIT THIS BLOCK FOR EACH KAGGLE RUN
 # ============================================================================
-GITHUB_REPO_URL = "https://github.com/YOUR_GITHUB_USER/zenu.git"
+GITHUB_REPO_URL = "https://github.com/phon-t/zenu.git"
 HF_DATASET_REPO = "YOUR_HF_USER/zenu-corpus-v1"
-HF_MODEL_BASE = "YOUR_HF_USER/zenu-ettin85m"
+HF_MODEL_BASE = "YOUR_HF_USER/zenu-85m"
 
 # Choose one of: "stage0_data", "stage0b_distill", "stage1", "stage2", "stage3", "stage4_soup", "stage5_eval"
 RUN_MODE = "stage1"

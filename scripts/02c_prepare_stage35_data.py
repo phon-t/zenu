@@ -2,7 +2,7 @@
 Stage 3.5 Targeted Corpus Builder — State-Grounding + OOD Calibration + Generic Abstention
 + Conversation-First When2Call (`train_pref` + `train_sft`). (CPU-only, Leakage-Free)
 
-Directly fixes every remaining weakness measured in Muse's 2026-12-31 Stage 3 diagnostic:
+Directly fixes the remaining weaknesses measured in the Stage 3 diagnostic:
   1. Generic State-Grounding & OOD Overconfidence (mismatched-state null AUROC 0.580;
      empty-state mean confidence 77.6%!):
        - ~24K dual-mode ungrounded rows (`grounding_mode = 3`) across ALL in-context formats

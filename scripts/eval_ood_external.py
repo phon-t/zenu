@@ -2,7 +2,7 @@
 Step 0 & Step 5 — Zero-GPU External OOD Benchmark Evaluator for Zenu.
 
 Evaluates any Zenu checkpoint (local dir or HF repo) on true held-out external
-benchmarks using Muse's verified fast CPU path (bf16-autocast backbone + fp32 head
+benchmarks using the fast CPU path (bf16-autocast backbone + fp32 head
 + option-embedding cache + resumable JSONL predictions), OR CUDA FP16 if a GPU is
 present:
 

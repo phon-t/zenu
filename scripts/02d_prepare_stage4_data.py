@@ -476,7 +476,7 @@ def build_stage4_grounding_eval(val_rows: List[Dict[str, Any]], seed: int = 4040
       - 250 real grounded rows (`grounding_mode=0`) across decisionbank, synthetic_paperclip, boolq, mnli
       - 200 STRICTLY SAME-SOURCE mismatch twins (`grounding_mode=3`, empty_frac=0.0)
       - 50 empty-state twins (`grounding_mode=3`, empty_frac=1.0)
-    Directly mirrors Muse's hard 600-row mismatch probe!
+    Directly mirrors the held-out paired same-source mismatch evaluation probe.
     """
     rng = random.Random(seed)
     by_src: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
