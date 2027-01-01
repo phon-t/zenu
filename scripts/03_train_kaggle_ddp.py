@@ -100,13 +100,21 @@ def upload_checkpoint_to_hf(local_dir: Path, hf_repo_id: str, commit_msg: str, p
     try:
         api = HfApi()
         api.create_repo(repo_id=hf_repo_id, exist_ok=True, repo_type="model", private=private)
+        if private:
+            info_pre = api.repo_info(repo_id=hf_repo_id, repo_type="model")
+            if not info_pre.private:
+                raise RuntimeError(f"Refusing upload: HF repo {hf_repo_id} is NOT private!")
         api.upload_folder(
             folder_path=str(local_dir),
             repo_id=hf_repo_id,
             repo_type="model",
             commit_message=commit_msg,
         )
-        print(f"[HF-SYNC] Uploaded {local_dir} -> https://huggingface.co/{hf_repo_id} (private={private})", flush=True)
+        if private:
+            info_post = api.repo_info(repo_id=hf_repo_id, repo_type="model")
+            if not info_post.private:
+                raise RuntimeError(f"Post-upload check failed: {hf_repo_id} is NOT private!")
+        print(f"[HF-SYNC] Uploaded {local_dir} -> https://huggingface.co/{hf_repo_id} (verified private={private})", flush=True)
     except Exception as e:
         print(f"[HF-SYNC WARN] Upload failed (will retry next checkpoint): {e}", flush=True)
 
@@ -258,17 +266,23 @@ def compute_binary_auroc(scores: list, labels: list) -> float:
 
 @torch.no_grad()
 def selection_score(val_m: Dict, stage: int) -> float:
-    """Joint best-checkpoint metric across DS, with-decline DS, negation, and grounding AUROC."""
+    """Joint best-checkpoint metric across DS, with-decline DS, negation, and grounding."""
     ds = float(val_m.get("decision_score", 0.0))
     score = ds
-    if stage == 35 and "with_decline_ds" in val_m:
+    if stage == 4 and "with_decline_ds" in val_m:
+        score = 0.45 * ds + 0.45 * float(val_m["with_decline_ds"])
+        if "grounding_null_auroc" in val_m:
+            score += 6.0 * (float(val_m["grounding_null_auroc"]) - 0.5)
+        if "ungrounded_argmax_null_pct" in val_m:
+            score += 0.04 * float(val_m["ungrounded_argmax_null_pct"])
+    elif stage == 35 and "with_decline_ds" in val_m:
         score = 0.45 * ds + 0.45 * float(val_m["with_decline_ds"])
         if "grounding_null_auroc" in val_m:
             score += 8.0 * (float(val_m["grounding_null_auroc"]) - 0.5)
     elif stage >= 3 and "with_decline_ds" in val_m:
         score = 0.5 * ds + 0.5 * float(val_m["with_decline_ds"])
     if stage >= 2 and "unseen_neg_fail_to_flip_pct" in val_m:
-        score -= 0.05 * float(val_m["unseen_neg_fail_to_flip_pct"])
+        score -= (0.06 if stage == 4 else 0.05) * float(val_m["unseen_neg_fail_to_flip_pct"])
     return score
 
 
@@ -438,7 +452,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", type=str, default="ettin85m", choices=["ettin85m", "zenu60m", "zenu95m"])
     ap.add_argument("--backbone_id", type=str, default="jhu-clsp/ettin-encoder-68m")
-    ap.add_argument("--stage", type=int, default=1, choices=[1, 2, 3, 35])
+    ap.add_argument("--stage", type=int, default=1, choices=[1, 2, 3, 35, 4])
     ap.add_argument("--dataset_repo", type=str, required=True, help="HF dataset repo or local path")
     ap.add_argument("--init_from_hf", type=str, default="", help="Load weights from prior stage HF repo/dir")
     ap.add_argument("--resume_from_hf", type=str, default="", help="Resume exact step+optimizer from HF repo/dir")
@@ -590,7 +604,7 @@ def main():
             bb_params.append(p)
         else:
             head_params.append(p)
-    lr_mult = {1: 1.0, 2: 0.4, 3: 0.25, 35: 0.20}[args.stage]
+    lr_mult = {1: 1.0, 2: 0.4, 3: 0.25, 35: 0.20, 4: 0.18}[args.stage]
     param_groups = [
         {"params": bb_params, "lr": args.lr_backbone * lr_mult},
         {"params": head_params, "lr": args.lr_head * lr_mult},
@@ -627,10 +641,11 @@ def main():
 
     # Stage-specific loss weights
     stage_cfg = {
-        1: dict(alpha_hard=0.25, lambda_brier=0.0, lambda_sym=0.0, lambda_neg=0.0, lambda_neg_ce=0.0, lambda_ungrounded_unif=0.0),
-        2: dict(alpha_hard=0.25, lambda_brier=0.25, lambda_sym=0.50, lambda_neg=0.80, lambda_neg_ce=0.65, lambda_ungrounded_unif=0.0),
-        3: dict(alpha_hard=0.15, lambda_brier=0.80, lambda_sym=0.25, lambda_neg=0.40, lambda_neg_ce=0.35, lambda_ungrounded_unif=0.0),
-        35: dict(alpha_hard=0.15, lambda_brier=0.50, lambda_sym=0.25, lambda_neg=0.45, lambda_neg_ce=0.40, lambda_ungrounded_unif=0.65),
+        1: dict(alpha_hard=0.25, lambda_brier=0.0, lambda_rps=0.0, lambda_sym=0.0, lambda_neg=0.0, lambda_neg_ce=0.0, lambda_ungrounded_unif=0.0),
+        2: dict(alpha_hard=0.25, lambda_brier=0.25, lambda_rps=0.0, lambda_sym=0.50, lambda_neg=0.80, lambda_neg_ce=0.65, lambda_ungrounded_unif=0.0),
+        3: dict(alpha_hard=0.15, lambda_brier=0.80, lambda_rps=0.0, lambda_sym=0.25, lambda_neg=0.40, lambda_neg_ce=0.35, lambda_ungrounded_unif=0.0),
+        35: dict(alpha_hard=0.15, lambda_brier=0.50, lambda_rps=0.0, lambda_sym=0.25, lambda_neg=0.45, lambda_neg_ce=0.40, lambda_ungrounded_unif=0.65),
+        4: dict(alpha_hard=0.15, lambda_brier=0.50, lambda_rps=0.40, lambda_sym=0.25, lambda_neg=0.45, lambda_neg_ce=0.40, lambda_ungrounded_unif=0.55),
     }[args.stage]
 
     # 5. Training Loop
@@ -659,14 +674,16 @@ def main():
             weights = batch["sample_weights"].to(device, non_blocking=True)
             raw_soft = batch["soft_probs"].to(device, non_blocking=True)
             raw_has_soft = batch["has_soft"].to(device, non_blocking=True)
+            q_types_dev = batch["q_types"].to(device, non_blocking=True)
             gmode = batch.get("grounding_mode", torch.zeros(targets.shape[0], dtype=torch.long)).to(device, non_blocking=True)
 
             is_abst_stage = args.stage >= 3
             include_null = True if is_abst_stage else batch["include_null"]
-            ungrounded_mask = (gmode == 3) if args.stage == 35 else None
+            ungrounded_mask = (gmode == 3) if args.stage in (35, 4) else None
+            rps_mask = ((q_types_dev == 2) & (gmode == 0)) if args.stage == 4 else None
             soft_row_mask = None
             if is_abst_stage:
-                hard_peak = 0.92 if args.stage == 35 else 0.94
+                hard_peak = {3: 0.94, 35: 0.92, 4: 0.90}.get(args.stage, 0.92)
                 soft_targets = student_aware_abstention_targets(
                     model_raw, batch, device, hard_answerable_peak=hard_peak
                 )
@@ -690,7 +707,7 @@ def main():
                     option_tok_mask=opt_tmask,
                     option_valid_mask=opt_vmask,
                     include_null=include_null,
-                    q_type=batch["q_types"].to(device),
+                    q_type=q_types_dev,
                 )
 
                 sym_pair = None
@@ -709,7 +726,7 @@ def main():
                         option_tok_mask=opt_tmask[:1],
                         option_valid_mask=opt_vmask[:1],
                         include_null=include_null,
-                        q_type=batch["q_types"][:1].to(device),
+                        q_type=q_types_dev[:1],
                     )
                     dummy_alt_logits = out_dummy["logits"]
                 if args.stage >= 2 and "alt_batch" in batch:
@@ -766,6 +783,7 @@ def main():
                     neg_flipped_targets=neg_flipped_tgts,
                     neg_flipped_soft=neg_flipped_soft,
                     ungrounded_mask=ungrounded_mask,
+                    rps_mask=rps_mask,
                     has_null_slot=include_null,
                     **stage_cfg,
                 )
@@ -793,9 +811,9 @@ def main():
                     print(
                         f"  [Ep {epoch+1}/{args.epochs} | Step {global_step}/{total_opt_steps}] "
                         f"loss={avg_l:.4f} (ce={loss_dict['ce']:.3f}, kl={loss_dict['kl']:.3f}, "
-                        f"brier={loss_dict['brier']:.3f}, sym={loss_dict['sym']:.3f}, "
-                        f"neg={loss_dict['neg']:.3f}, neg_ce={loss_dict['neg_ce']:.3f}, "
-                        f"unif={loss_dict['unif']:.3f}) "
+                        f"brier={loss_dict['brier']:.3f}, rps={loss_dict['rps']:.3f}, "
+                        f"sym={loss_dict['sym']:.3f}, neg={loss_dict['neg']:.3f}, "
+                        f"neg_ce={loss_dict['neg_ce']:.3f}, unif={loss_dict['unif']:.3f}) "
                         f"| lr={scheduler.get_last_lr()[0]:.2e} | {elapsed_h:.2f}h",
                         flush=True,
                     )

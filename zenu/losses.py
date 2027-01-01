@@ -128,6 +128,7 @@ def decision_native_loss(
     neg_flipped_targets: Optional[torch.Tensor] = None,
     neg_flipped_soft: Optional[torch.Tensor] = None,
     ungrounded_mask: Optional[torch.Tensor] = None,
+    rps_mask: Optional[torch.Tensor] = None,
     has_null_slot: bool = False,
     alpha_hard: float = 0.25,
     skew_alpha: float = 0.10,
@@ -136,6 +137,7 @@ def decision_native_loss(
     lambda_neg: float = 0.0,
     lambda_neg_ce: float = 0.60,
     lambda_ungrounded_unif: float = 0.0,
+    lambda_rps: float = 0.0,
 ) -> Dict[str, torch.Tensor]:
     """
     Staged Decision-Native Loss (STRICTLY FP32 under T4 FP16 autocast):
@@ -144,6 +146,8 @@ def decision_native_loss(
       - Stage 3: enable lambda_brier=0.8 + Student-Aware Abstention soft targets + negation replay
       - Stage 3.5: dual-mode grounding — Decline=0.88 on [K+1] AND uniform 1/K on answer-only [:K]
                    via lambda_ungrounded_unif (breaks 77.6% empty-state confidence shortcut!)
+      - Stage 4: adds strictly proper ordinal Ranked Probability Score (lambda_rps) on score rows
+                 + same-source mismatch grounding + long-doc choice/score calibration!
     """
     logits = logits.float()
     if valid_mask is not None:
@@ -181,24 +185,52 @@ def decision_native_loss(
     else:
         distill_loss = ce_loss
 
-    brier_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
-    if lambda_brier > 0.0:
+    # Target distribution (shared by Brier and ordinal RPS)
+    tgt_dist = None
+    if lambda_brier > 0.0 or lambda_rps > 0.0:
         if soft_targets is not None:
             tgt_dist = soft_targets.float()
             if valid_mask is not None:
                 tgt_dist = tgt_dist * valid_mask.float()
             tgt_dist = tgt_dist / tgt_dist.sum(dim=-1, keepdim=True).clamp(min=1e-7)
             if hard_targets is not None and has_soft is not None and not has_soft.all():
-                # Mixed batch: hard-only rows get their one-hot target, not zeros.
                 one_hot = F.one_hot(hard_targets.clamp(min=0), num_classes=K).float()
                 tgt_dist = torch.where(has_soft.unsqueeze(-1), tgt_dist, one_hot)
-        else:
+        elif hard_targets is not None:
             tgt_dist = F.one_hot(hard_targets.clamp(min=0), num_classes=K).float()
+
+    brier_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
+    if lambda_brier > 0.0 and tgt_dist is not None:
         per_b = (probs - tgt_dist).pow(2)
         if valid_mask is not None:
             per_b = per_b * valid_mask.float()
         per_b = per_b.sum(dim=-1)
         brier_loss = (per_b * sw).sum() / sw.sum().clamp(min=1e-6)
+
+    # Stage 4: Strictly Proper Ordinal Ranked Probability Score (RPS) on q_type==2 score rows!
+    rps_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
+    if lambda_rps > 0.0 and rps_mask is not None and rps_mask.any() and tgt_dist is not None:
+        rm = rps_mask.bool()
+        ans_logits = logits[rm, :-1] if (has_null_slot and K > 1) else logits[rm]
+        ans_tgt = tgt_dist[rm, :-1] if (has_null_slot and K > 1) else tgt_dist[rm]
+        if valid_mask is not None:
+            ans_vm = valid_mask[rm, :-1] if (has_null_slot and K > 1) else valid_mask[rm]
+            ans_logits = ans_logits.masked_fill(~ans_vm, -1e4)
+            vm_f = ans_vm.float()
+        else:
+            vm_f = torch.ones_like(ans_logits)
+        valid_k = vm_f.sum(dim=-1)
+        ok_ord = (valid_k >= 3.0) & (ans_tgt.sum(dim=-1) > 1e-6)
+        if ok_ord.any():
+            p_ord = F.softmax(ans_logits[ok_ord], dim=-1) * vm_f[ok_ord]
+            q_ord = ans_tgt[ok_ord] * vm_f[ok_ord]
+            q_ord = q_ord / q_ord.sum(dim=-1, keepdim=True).clamp(min=1e-7)
+            cdf_p = torch.cumsum(p_ord, dim=-1)
+            cdf_q = torch.cumsum(q_ord, dim=-1)
+            # Only sum over valid bins (at bin valid_k-1, cdf_p==cdf_q==1 so diff==0)
+            per_rps = ((cdf_p - cdf_q).pow(2) * vm_f[ok_ord]).sum(dim=-1) / (valid_k[ok_ord] - 1.0).clamp(min=1.0)
+            w_ord = sw[rm][ok_ord]
+            rps_loss = (per_rps * w_ord).sum() / w_ord.sum().clamp(min=1e-6)
 
     sym_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
     if lambda_sym > 0.0 and sym_logits_pair is not None:
@@ -220,15 +252,12 @@ def decision_native_loss(
     neg_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
     neg_ce_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
     if lambda_neg > 0.0 and neg_logits_pair is not None:
-        # 1. Complementarity: P(yes|q) + P(yes|~q) = 1
         l_pos = neg_logits_pair[0].float()
         l_neg = neg_logits_pair[1].float()
         p_yes_q = F.softmax(l_pos, dim=-1)[:, 1]
         p_yes_neg = F.softmax(l_neg, dim=-1)[:, 1]
         neg_loss = (p_yes_q + p_yes_neg - 1.0).pow(2).mean()
 
-        # 2. Direct flipped-target supervision on ~q (prevents p=0.5 saddle point
-        #    and learns semantic negation ~5x faster without dragging positive acc!)
         if lambda_neg_ce > 0.0:
             neg_terms = []
             if neg_flipped_targets is not None:
@@ -246,8 +275,7 @@ def decision_native_loss(
             if neg_terms:
                 neg_ce_loss = sum(neg_terms) / len(neg_terms)
 
-    # Stage 3.5: Answer-only uniform entropy + Brier regularization on ungrounded rows.
-    # Forces softmax(z_1..z_K) -> 1/valid_k even when include_null=False at OOD inference!
+    # Stage 3.5 / 4: Answer-only uniform entropy + Brier regularization on ungrounded rows.
     unif_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
     if lambda_ungrounded_unif > 0.0 and ungrounded_mask is not None and ungrounded_mask.any():
         um = ungrounded_mask.bool()
@@ -259,10 +287,9 @@ def decision_native_loss(
         else:
             vm_f = torch.ones_like(ans_logits)
         denom = vm_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        u = vm_f / denom  # uniform 1/valid_k
+        u = vm_f / denom
         log_p_ans = F.log_softmax(ans_logits, dim=-1)
         p_ans = log_p_ans.exp()
-        # KL(u || p_ans) + Brier(p_ans, u)
         kl_u = (u * (u.clamp(min=1e-7).log() - log_p_ans) * vm_f).sum(dim=-1)
         brier_u = ((p_ans - u).pow(2) * vm_f).sum(dim=-1)
         unif_loss = (0.5 * kl_u + 0.5 * brier_u).mean()
@@ -270,6 +297,7 @@ def decision_native_loss(
     total = (
         distill_loss
         + lambda_brier * brier_loss
+        + lambda_rps * rps_loss
         + lambda_sym * sym_loss
         + lambda_neg * neg_loss
         + lambda_neg_ce * neg_ce_loss
@@ -280,6 +308,7 @@ def decision_native_loss(
         "ce": ce_loss.detach(),
         "kl": kl_loss.detach(),
         "brier": brier_loss.detach(),
+        "rps": rps_loss.detach(),
         "sym": sym_loss.detach(),
         "neg": neg_loss.detach(),
         "neg_ce": neg_ce_loss.detach(),

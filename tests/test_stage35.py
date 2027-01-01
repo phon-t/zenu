@@ -176,6 +176,7 @@ def test_stage35_corpus_builder_offline():
         make_record("bq_1", "boolq", 1, "Wikipedia passage delta " * 5, "Does Python support classes?", ["No", "Yes"], target=1),
         make_record("mn_1", "mnli", 0, "Premise text epsilon " * 5, "Relation?", ["E", "N", "C"], target=0),
         make_record("w2_1", "when2call", 0, "Available Tools:\n[{\"name\":\"t1\"}]\n\nConversation:\nuser: run t1", "Action?", ["Call a tool", "Answer directly", "Ask", "Cannot"], target=0),
+        make_record("w2_2", "when2call", 0, "Available Tools:\n[{\"name\":\"t1\"}]\n\nConversation:\nuser: what is 2+2", "Action?", ["Call a tool", "Answer directly", "Ask", "Cannot"], target=1),
     ]
     s35 = prep35.build_stage35_train(synth_train, heldout_group_ids=set(), seed=42, skip_external_downloads=True)
     # Must contain synthetic_paperclip AND grounding_mode==3 ungrounded rows AND Conversation-first when2call!

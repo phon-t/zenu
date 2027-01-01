@@ -19,6 +19,7 @@ Usage (CPU, 0 GPU hours):
 from __future__ import annotations
 
 import argparse
+import shutil
 import copy
 import json
 import os
@@ -76,32 +77,68 @@ def soup_models(models: List[nn.Module], weights: List[float]) -> nn.Module:
     return souped
 
 
-def fit_scalar_temp(raw_logits_list: List[torch.Tensor], targets_list: List[int], min_temp: float = 1.0) -> float:
-    """Fit temperature T >= min_temp minimizing 0.5*NLL + 0.5*Brier on variable-K logits."""
-    if not raw_logits_list:
+def fit_scalar_temp(
+    raw_logits_list: List[torch.Tensor],
+    targets_list: List[int],
+    min_temp: float = 0.25,
+    max_temp: float = 10.0,
+    init_temp: float = 1.3,
+) -> float:
+    """
+    Fit scalar temperature T in (min_temp, max_temp) minimizing 0.5*NLL + 0.5*Brier
+    on variable-K logits.
+
+    Uses smooth sigmoid parameterization (never hits a zero-gradient clamp boundary!)
+    and explicit torch.enable_grad() so callers inside no_grad() cannot silently disable LBFGS.
+    """
+    import math
+    from collections import defaultdict
+
+    by_k_lgs: Dict[int, List[torch.Tensor]] = defaultdict(list)
+    by_k_tgts: Dict[int, List[int]] = defaultdict(list)
+    for lg, y in zip(raw_logits_list, targets_list):
+        if 0 <= y < lg.shape[0]:
+            by_k_lgs[int(lg.shape[0])].append(lg.detach().float())
+            by_k_tgts[int(lg.shape[0])].append(int(y))
+
+    total_n = sum(len(v) for v in by_k_tgts.values())
+    if total_n == 0:
         return 1.0
-    log_t = nn.Parameter(torch.zeros(1))
-    opt = torch.optim.LBFGS([log_t], lr=0.1, max_iter=80)
 
-    def closure():
-        opt.zero_grad()
-        T = torch.exp(log_t).clamp(min=min_temp, max=10.0)
-        losses = []
-        for lg, y in zip(raw_logits_list, targets_list):
-            if y < 0 or y >= lg.shape[0]:
-                continue
-            sc = lg / T
-            p = F.softmax(sc, dim=-1)
-            oh = F.one_hot(torch.tensor(y), num_classes=lg.shape[0]).float()
-            nll = -F.log_softmax(sc, dim=-1)[y]
-            brier = (p - oh).pow(2).sum()
-            losses.append(0.5 * nll + 0.5 * brier)
-        loss = torch.stack(losses).mean() if losses else (log_t * 0.0).sum()
-        loss.backward()
-        return loss
+    grouped = [
+        (torch.stack(by_k_lgs[k], dim=0), torch.tensor(by_k_tgts[k], dtype=torch.long), k)
+        for k in sorted(by_k_lgs)
+    ]
 
-    opt.step(closure)
-    return float(torch.exp(log_t).clamp(min=min_temp, max=10.0).item())
+    # Inverse-sigmoid initialization at init_temp strictly inside (min_temp, max_temp)
+    p0 = min(max((init_temp - min_temp) / (max_temp - min_temp), 1e-4), 1.0 - 1e-4)
+    u0 = math.log(p0 / (1.0 - p0))
+
+    with torch.enable_grad():
+        raw_u = nn.Parameter(torch.tensor([u0], dtype=torch.float32))
+        opt = torch.optim.LBFGS([raw_u], lr=0.5, max_iter=80, line_search_fn="strong_wolfe")
+
+        def _get_T() -> torch.Tensor:
+            return min_temp + (max_temp - min_temp) * torch.sigmoid(raw_u)
+
+        def closure():
+            opt.zero_grad()
+            T = _get_T()
+            loss_sum = torch.zeros((), dtype=torch.float32)
+            for lgs_k, ys_k, k in grouped:
+                sc = lgs_k / T
+                log_p = F.log_softmax(sc, dim=-1)
+                p = log_p.exp()
+                nll = F.nll_loss(log_p, ys_k, reduction="sum")
+                oh = F.one_hot(ys_k, num_classes=k).float()
+                brier = (p - oh).pow(2).sum()
+                loss_sum = loss_sum + 0.5 * nll + 0.5 * brier
+            loss = loss_sum / float(total_n)
+            loss.backward()
+            return loss
+
+        opt.step(closure)
+        return float(_get_T().detach().item())
 
 
 @torch.no_grad()
@@ -205,7 +242,7 @@ def main():
     ap.add_argument("--public", action="store_true", help="Make HF repo public (default: private)")
     ap.add_argument("--max_cal_samples", type=int, default=5001)
     ap.add_argument("--max_val_samples", type=int, default=5000)
-    ap.add_argument("--max_state_len", type=int, default=1024)
+    ap.add_argument("--max_state_len", type=int, default=1536)
     ap.add_argument("--no_cpu_bf16", action="store_true")
     args = ap.parse_args()
 
@@ -237,14 +274,14 @@ def main():
     old_temps = {qt: float(souped.log_temps.data[qt].exp().item()) for qt in (0, 1, 2)}
     fitted_by_id: Dict[int, float] = {}
     fitted: Dict[str, float] = {}
-    with torch.no_grad():
-        for qt, label in [(0, "choice"), (1, "yesno"), (2, "score")]:
-            T = fit_scalar_temp(cal_logits[qt], cal_targets[qt], min_temp=1.0)
+    for qt, label in [(0, "choice"), (1, "yesno"), (2, "score")]:
+        T = fit_scalar_temp(cal_logits[qt], cal_targets[qt], min_temp=0.25, max_temp=10.0, init_temp=1.3)
+        with torch.no_grad():
             souped.log_temps.data[qt] = float(torch.log(torch.tensor(T)).item())
-            fitted_by_id[qt] = T
-            fitted[label] = round(T, 4)
+        fitted_by_id[qt] = T
+        fitted[label] = round(T, 4)
 
-    print(f"Fitted per-type calibration temperatures (T >= 1.0): {json.dumps(fitted)}", flush=True)
+    print(f"Fitted per-type calibration temperatures ([0.25, 10.0]): {json.dumps(fitted)}", flush=True)
 
     # Verify before-vs-after on validation split if available
     cal_report: Dict[str, object] = {"fitted_temps": fitted, "previous_temps": {k: round(v, 4) for k, v in old_temps.items()}}
@@ -263,14 +300,25 @@ def main():
 
     if args.push_hf_repo:
         api = HfApi()
-        api.create_repo(repo_id=args.push_hf_repo, exist_ok=True, repo_type="model", private=(not args.public))
+        want_private = not args.public
+        _cache = out_dir / "_soup_cache"
+        if _cache.exists():
+            shutil.rmtree(_cache)
+            print(f"Removed {_cache} before HF upload", flush=True)
+        api.create_repo(repo_id=args.push_hf_repo, exist_ok=True, repo_type="model", private=want_private)
+        info_pre = api.repo_info(repo_id=args.push_hf_repo, repo_type="model")
+        if want_private and not info_pre.private:
+            raise RuntimeError(f"Refusing upload: HF repo {args.push_hf_repo} is NOT private!")
         api.upload_folder(
             folder_path=str(out_dir),
             repo_id=args.push_hf_repo,
             repo_type="model",
             commit_message=f"Stage 4 Calibrated release (temps={fitted})",
         )
-        print(f"Pushed release to https://huggingface.co/{args.push_hf_repo} (private={not args.public})", flush=True)
+        info_post = api.repo_info(repo_id=args.push_hf_repo, repo_type="model")
+        if want_private and not info_post.private:
+            raise RuntimeError(f"Post-upload check failed: {args.push_hf_repo} is NOT private!")
+        print(f"Pushed release to https://huggingface.co/{args.push_hf_repo} (verified private={info_post.private})", flush=True)
 
 
 if __name__ == "__main__":
